@@ -1,0 +1,6 @@
+{
+  "name": "Apex Circuit",
+  "description": "A sunlit 3D Grand Prix racing game with two coastal and alpine circuits, drifting nitro boost, and AI rivals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
