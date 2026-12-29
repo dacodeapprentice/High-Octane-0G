@@ -30,11 +30,8 @@ export interface TestTelemetry {
   onWall: boolean;
   isBoosting: boolean;
   isAirBraking: boolean;
-  isHandBraking: boolean;
-  isDrifting: boolean;
-  driftCharge: number;
-  driftBoostActive: boolean;
   isGliding: boolean;
+  glideBoostPct: number;
   trickLabel: string | null;
   cameraMode: TestCameraMode;
   webglError: string | null;
@@ -46,7 +43,6 @@ export interface TouchInput {
   accel: boolean;
   brake: boolean;
   airBrake: boolean;
-  handBrake: boolean;
   boost: boolean;
 }
 
@@ -75,6 +71,8 @@ const _shadowMat = new THREE.Matrix4();
 const _camFwd = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
 const _rollQ = new THREE.Quaternion();
+const _camFollowDir = new THREE.Vector3();
+const _velDir = new THREE.Vector3();
 
 interface SpeedStreak {
   corner: number; // 0..3 diagonal screen corner quadrant
@@ -160,7 +158,6 @@ export class ShipTestEngine {
     accel: false,
     brake: false,
     airBrake: false,
-    handBrake: false,
     boost: false,
   };
 
@@ -344,8 +341,7 @@ export class ShipTestEngine {
     const absSpeed = s.vel.length();
     const speedRatio = Math.max(0, Math.min(1.4, absSpeed / Math.max(30, this.params.maxSpeed)));
     const boostAdd = s.isBoosting ? 0.34 : 0;
-    const driftAdd = s.isDrifting ? 0.14 : 0;
-    const intensity = Math.max(0, Math.min(1, (speedRatio - 0.34) * 1.5 + boostAdd + driftAdd));
+    const intensity = Math.max(0, Math.min(1, (speedRatio - 0.34) * 1.5 + boostAdd));
 
     if (intensity < 0.03 || this.cameraMode === 'side') {
       this.speedLines.visible = false;
@@ -355,15 +351,7 @@ export class ShipTestEngine {
     this.speedLines.visible = true;
     this.speedLineMat.opacity = intensity * (s.isBoosting ? 0.72 : 0.48);
     this.speedLineMat.color.set(
-      s.isBoosting
-        ? '#ffffff'
-        : s.isDrifting
-          ? s.driftCharge >= 0.82
-            ? '#f472b6'
-            : '#fbbf24'
-          : s.isGliding
-            ? '#c4b5fd'
-            : '#67e8f9',
+      s.isBoosting ? '#ffffff' : s.isGliding ? '#c4b5fd' : '#67e8f9',
     );
 
     this.camera.getWorldDirection(_camFwd);
@@ -505,9 +493,29 @@ export class ShipTestEngine {
     window.addEventListener('resize', this.handleResize);
     window.addEventListener('keydown', this.handleKeyDown, { passive: false });
     window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost, false);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored, false);
   }
+
+  private clearAllInputs(): void {
+    this.keys.clear();
+    this.touch.left = false;
+    this.touch.right = false;
+    this.touch.accel = false;
+    this.touch.brake = false;
+    this.touch.airBrake = false;
+    this.touch.boost = false;
+  }
+
+  private handleWindowBlur = (): void => {
+    this.clearAllInputs();
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (document.hidden) this.clearAllInputs();
+  };
 
   private handleContextLost = (e: Event): void => {
     e.preventDefault();
@@ -584,7 +592,6 @@ export class ShipTestEngine {
         (this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.touch.left ? 1 : 0) -
         (this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.touch.right ? 1 : 0),
       airBrake: this.touch.airBrake,
-      handBrake: this.keys.has('Space') || this.touch.handBrake,
       boost:
         this.keys.has('ShiftLeft') ||
         this.keys.has('ShiftRight') ||
@@ -597,7 +604,6 @@ export class ShipTestEngine {
     const subDt = dt / substeps;
     let landingEvent = 0;
     let barrierEvent = 0;
-    let driftReleaseEvent = 0;
     let lastSurface = this.track.sampleSurfaceAt(
       this.state.pos.x,
       this.state.pos.y,
@@ -615,25 +621,6 @@ export class ShipTestEngine {
       stepShipMotor(this.state, input, this.params, lastSurface, subDt);
       if (this.state.justLandedStrength > landingEvent) landingEvent = this.state.justLandedStrength;
       if (this.state.barrierHitStrength > barrierEvent) barrierEvent = this.state.barrierHitStrength;
-      if (this.state.driftJustReleased > driftReleaseEvent) driftReleaseEvent = this.state.driftJustReleased;
-    }
-
-    if (driftReleaseEvent > 0) {
-      this.hitShake = Math.max(this.hitShake, 0.25 + driftReleaseEvent * 0.28);
-      const s = this.state;
-      const burstCol = driftReleaseEvent >= 0.8 ? '#f472b6' : '#22d3ee';
-      const count = driftReleaseEvent >= 0.8 ? 10 : 6;
-      for (let k = 0; k < count; k++) {
-        this.spawnPlasma(
-          s.pos.x - s.forward.x * 2.6 + (Math.random() - 0.5) * 2.2,
-          s.pos.y - s.forward.y * 2.6 + (Math.random() - 0.5) * 1.2,
-          s.pos.z - s.forward.z * 2.6 + (Math.random() - 0.5) * 2.2,
-          k % 2 === 0 ? '#ffffff' : burstCol,
-          1.15 + driftReleaseEvent * 0.5,
-          0.38,
-          6.5,
-        );
-      }
     }
 
     // Track mid-air barrel-roll tricks!
@@ -714,12 +701,11 @@ export class ShipTestEngine {
       );
     }
 
-    // Respawn back onto the track centerline if the ship genuinely flies off the lip or falls below!
+    // Generous respawn limits so players have wide-open sky to float far outside the track!
     const absLat = Math.abs(lastSurface.signedLateral);
-    const outPastDeck = absLat > 36.5;
-    const fellBelowTrack = this.state.pos.y < lastSurface.trackHeight - 13.0;
-    const exitedLipFar = lastSurface.atLip && absLat > 32.5 && lastSurface.signedDist > 6.5;
-    if (outPastDeck || fellBelowTrack || exitedLipFar) {
+    const outPastDeck = absLat > 125.0;
+    const fellBelowTrack = this.state.pos.y < lastSurface.trackHeight - 52.0;
+    if (outPastDeck || fellBelowTrack) {
       const rp = this.track.getRespawnTransform(lastSurface.sampleIndex);
       this.state = createInitialMotorState(rp.pos, rp.yaw, this.params.hoverHeight);
       this.state.sampleIndex = rp.sampleIndex;
@@ -793,38 +779,31 @@ export class ShipTestEngine {
     this.shipMesh.root.position.copy(s.pos);
     this.shipMesh.root.quaternion.copy(s.quat);
 
-    // Subtle anti-grav hover shimmer along ship's local surface-normal up axis
-    this.shipMesh.bodyGroup.position.y = s.grounded ? Math.sin(tNow * 4.5) * 0.045 - 0.35 : -0.35;
+    // Subtle anti-grav hover shimmer (plus crisp aero hum during active glide boost!)
+    this.shipMesh.bodyGroup.position.y = s.grounded
+      ? Math.sin(tNow * 4.5) * 0.045 - 0.35
+      : Math.sin(tNow * 14) * 0.025 * s.glideDeploy - 0.35;
 
-    // Articulated air-brake wing flaps
-    this.shipMesh.airBrakeFlaps[0].rotation.x = s.airBrakeFlap * 0.65;
-    this.shipMesh.airBrakeFlaps[1].rotation.x = s.airBrakeFlap * 0.65;
+    // Snappy articulated air-brake / aileron flaps react instantly to pitch & roll while gliding
+    const baseFlap = s.airBrakeFlap * 0.65;
+    const airPitchFlap = !s.grounded ? THREE.MathUtils.clamp(-s.pitchVel * 0.14, -0.35, 0.38) : 0;
+    const airRollFlap = !s.grounded ? THREE.MathUtils.clamp(s.rollVel * 0.12, -0.42, 0.42) : 0;
+    this.shipMesh.airBrakeFlaps[0].rotation.x = THREE.MathUtils.clamp(baseFlap + airPitchFlap + airRollFlap, -0.45, 0.78);
+    this.shipMesh.airBrakeFlaps[1].rotation.x = THREE.MathUtils.clamp(baseFlap + airPitchFlap - airRollFlap, -0.45, 0.78);
 
-    // Brake, drift & boost light cues (drift shifts amber -> magenta as mini-turbo charges!)
-    this.shipMesh.brakeLightMat.emissiveIntensity =
-      s.isHandBraking ? 4.2 : s.isDrifting ? 3.8 : s.isBraking || s.isAirBraking ? 3.2 : 0.65;
-    this.shipMesh.glowStripMat.emissiveIntensity = s.isBoosting ? 3.8 : s.isDrifting ? 3.2 : 2.0;
+    // Brake & boost light cues (boost glow strictly tied to player-triggered isBoosting!)
+    this.shipMesh.brakeLightMat.emissiveIntensity = s.isBraking || s.isAirBraking ? 3.2 : 0.65;
+    this.shipMesh.glowStripMat.emissiveIntensity = s.isBoosting ? 3.8 : 2.0;
 
-    // Ion thruster plumes respond to speed, drift, glide & boost
+    // Ion thruster plumes flare strictly on player boost & carve differentially when steering in mid-air
     const speedRatio = Math.min(1.3, Math.max(0.22, Math.hypot(s.forwardSpeed, s.lateralSpeed) / 75));
     const flicker = 0.92 + Math.sin(tNow * 55) * 0.14;
-    const plumeLen = (s.isBoosting ? 2.65 : s.isDrifting ? 1.55 : s.isHandBraking ? 0.35 : speedRatio * 1.15) * flicker;
-    this.shipMesh.thrusterCones[0].scale.set(1, 1, plumeLen);
-    this.shipMesh.thrusterCones[1].scale.set(1, 1, plumeLen);
-    this.shipMesh.thrusterCoreMat.color.set(
-      s.isBoosting
-        ? '#ffffff'
-        : s.isDrifting
-          ? s.driftCharge >= 0.82
-            ? '#f472b6'
-            : '#fbbf24'
-          : s.isGliding
-            ? '#818cf8'
-            : s.isHandBraking
-              ? '#ec4899'
-              : '#06b6d4',
-    );
-    this.shipMesh.thrusterCoreMat.opacity = s.isBoosting ? 0.98 : s.isDrifting ? 0.9 : 0.62 + speedRatio * 0.25;
+    const basePlume = (s.isBoosting ? 2.85 : speedRatio * 1.15) * flicker;
+    const steerKick = !s.grounded ? THREE.MathUtils.clamp(s.rollVel * 0.16, -0.55, 0.55) : 0;
+    this.shipMesh.thrusterCones[0].scale.set(1, 1, Math.max(0.2, basePlume - steerKick));
+    this.shipMesh.thrusterCones[1].scale.set(1, 1, Math.max(0.2, basePlume + steerKick));
+    this.shipMesh.thrusterCoreMat.color.set(s.isBoosting ? '#ffffff' : '#06b6d4');
+    this.shipMesh.thrusterCoreMat.opacity = s.isBoosting ? 0.98 : 0.62 + speedRatio * 0.25;
 
     // Grounded neon hover shadow projected perpendicularly onto the exact curved surface point!
     const sNormal = surfaceNormal ?? _worldUp;
@@ -864,32 +843,23 @@ export class ShipTestEngine {
       posAttr.needsUpdate = true;
     }
 
-    // Full 3D twin plasma trail puffs + fiery wingtip drift sparks!
+    // Full 3D twin plasma trail puffs aligned to the ship's real tilted nacelles!
     this.trailAccum += dt;
     if (this.trailAccum > 0.025 && Math.hypot(s.forwardSpeed, s.lateralSpeed) > 6) {
       this.trailAccum = 0;
       const tailX = s.pos.x - s.forward.x * 2.75;
       const tailY = s.pos.y - s.forward.y * 2.75;
       const tailZ = s.pos.z - s.forward.z * 2.75;
-      const driftCol = s.driftCharge >= 0.82 ? '#f472b6' : s.driftCharge >= 0.32 ? '#fbbf24' : '#38bdf8';
-      const col = s.isBoosting
-        ? '#ffffff'
-        : s.isDrifting
-          ? driftCol
-          : s.isGliding
-            ? '#a5f3fc'
-            : s.isHandBraking
-              ? '#f472b6'
-              : '#22d3ee';
-      const spread = s.isDrifting ? 3.8 : s.isHandBraking ? 3.2 : 0.4;
-      const wOff = s.isDrifting ? 1.95 : s.isHandBraking ? 1.5 : 0.56;
+      const col = s.isBoosting ? '#ffffff' : s.isGliding ? '#a5f3fc' : '#22d3ee';
+      const spread = 0.4;
+      const wOff = 0.56;
       this.spawnPlasma(
         tailX + s.right.x * wOff,
         tailY + s.right.y * wOff,
         tailZ + s.right.z * wOff,
         col,
-        s.isBoosting ? 0.85 : s.isDrifting ? 0.78 + s.driftCharge * 0.42 : s.isHandBraking ? 0.72 : 0.48,
-        s.isDrifting ? 0.32 : 0.28,
+        s.isBoosting ? 0.85 : 0.48,
+        0.28,
         spread,
       );
       this.spawnPlasma(
@@ -897,8 +867,8 @@ export class ShipTestEngine {
         tailY - s.right.y * wOff,
         tailZ - s.right.z * wOff,
         col,
-        s.isBoosting ? 0.85 : s.isDrifting ? 0.78 + s.driftCharge * 0.42 : s.isHandBraking ? 0.72 : 0.48,
-        s.isDrifting ? 0.32 : 0.28,
+        s.isBoosting ? 0.85 : 0.48,
+        0.28,
         spread,
       );
     }
@@ -912,15 +882,14 @@ export class ShipTestEngine {
   private updateCamera(dt: number): void {
     const s = this.state;
 
-    // Blend camera up between world up and ship's surface-aligned up vector!
-    // Keeps camera steady during airborne pitch steering so horizon stays readable!
-    const upBlend = s.isAirPitching
-      ? 0.18
-      : this.cameraMode === 'hood'
+    // Continuously blend camera up from track-hugging hover -> level sky horizon using s.glideBlend!
+    const baseUpBlend =
+      this.cameraMode === 'hood'
         ? 0.9
         : this.cameraMode === 'side'
           ? 0.35
           : 0.62;
+    const upBlend = THREE.MathUtils.lerp(baseUpBlend, 0.14, s.glideBlend);
     _camUpGoal.copy(_worldUp).lerp(s.up, upBlend).normalize();
 
     if (!this.hasInitCam) {
@@ -955,9 +924,9 @@ export class ShipTestEngine {
         _lookCurr.copy(_lookGoal);
         this.hasInitCam = true;
       } else {
-        const pRate = 1 - Math.exp(-8.5 * dt);
+        const pRate = 1 - Math.exp(-13 * dt);
         this.camera.position.lerp(_camGoal, pRate);
-        _lookCurr.lerp(_lookGoal, 1 - Math.exp(-12 * dt));
+        _lookCurr.lerp(_lookGoal, 1 - Math.exp(-17 * dt));
       }
     } else {
       // Dynamic dramatic distance ratio (out of 10):
@@ -972,26 +941,26 @@ export class ShipTestEngine {
           ? 0.4 + (speedNorm / 0.55) * 0.2
           : 0.6 + Math.min(1, (speedNorm - 0.55) / 0.45) * 0.2;
 
-      // Track sustained high-speed duration so camera reels back in after ~1.3s at speed
-      const atHighSpeed = speedNorm >= 0.72 && !s.isBraking && !s.isHandBraking;
+      // Track sustained high-speed duration so camera reels back in quickly at speed
+      const atHighSpeed = speedNorm >= 0.72 && !s.isBraking;
       if (atHighSpeed) {
         this.highSpeedHoldTime = Math.min(4.8, this.highSpeedHoldTime + dt);
       } else {
-        this.highSpeedHoldTime = Math.max(0, this.highSpeedHoldTime - dt * 2.4);
+        this.highSpeedHoldTime = Math.max(0, this.highSpeedHoldTime - dt * 3.0);
       }
 
-      // Smoothstep catch-up curve: stays wide during the initial burst (0..1.35s),
-      // then catches up dramatically over the next ~2.1s down toward ~5.5/10!
-      const rawCatch = THREE.MathUtils.clamp((this.highSpeedHoldTime - 1.35) / 2.1, 0, 1);
+      // Smoothstep catch-up curve: brief burst pull-away (0..0.35s),
+      // then catches up quickly over the next ~0.85s toward tight locked-in framing!
+      const rawCatch = THREE.MathUtils.clamp((this.highSpeedHoldTime - 0.35) / 0.85, 0, 1);
       const catchUp = rawCatch * rawCatch * (3 - 2 * rawCatch);
 
       // Fresh boost press gives a quick explosive pull-away before reeling back in
       if (s.isBoosting && !this.wasBoosting) {
         this.boostImpulse = 0.14;
-        this.highSpeedHoldTime = Math.min(this.highSpeedHoldTime, 0.65);
+        this.highSpeedHoldTime = Math.min(this.highSpeedHoldTime, 0.25);
       }
       this.wasBoosting = s.isBoosting;
-      this.boostImpulse = THREE.MathUtils.damp(this.boostImpulse, 0, 2.2, dt);
+      this.boostImpulse = THREE.MathUtils.damp(this.boostImpulse, 0, 3.8, dt);
 
       // Live elastic inertia kick: accelerates away on punchy thrust, dives in on braking
       const instAccel = THREE.MathUtils.clamp((absSpeed - this.prevAbsSpeed) / Math.max(0.008, dt), -90, 90);
@@ -1009,7 +978,7 @@ export class ShipTestEngine {
       );
 
       // Damp faster when catching up or braking so the camera aggressively chases the ship
-      const distDamp = this.camRatioCurr > targetRatio ? 6.2 : 7.5;
+      const distDamp = this.camRatioCurr > targetRatio ? 11.0 : 10.5;
       this.camRatioCurr = this.hasInitCam
         ? THREE.MathUtils.damp(this.camRatioCurr, targetRatio, distDamp, dt)
         : targetRatio;
@@ -1022,13 +991,25 @@ export class ShipTestEngine {
       const heightSpan = this.cameraMode === 'far' ? 4.1 : 2.85;
       const height = heightBase + (this.camRatioCurr - 0.36) * heightSpan * 1.35;
 
+      // Smoothly crossfade camera heading from ship forward -> actual flight path via glideBlend
+      // so the hover-in-air -> gliding transition feels completely fluid and readable!
+      _camFollowDir.copy(s.forward);
+      if (s.glideBlend > 0.01) {
+        const horizSpeed = Math.hypot(s.vel.x, s.vel.z);
+        if (horizSpeed > 8) {
+          _velDir.set(s.vel.x, THREE.MathUtils.clamp(s.vel.y * 0.25, -0.35, 0.25), s.vel.z).normalize();
+          const glideCamBlend = s.glideBlend * (s.isBoosting ? 0.85 : 0.68);
+          _camFollowDir.lerp(_velDir, glideCamBlend).normalize();
+        }
+      }
+
       _camGoal
         .copy(s.pos)
-        .addScaledVector(s.forward, -dist)
+        .addScaledVector(_camFollowDir, -dist)
         .addScaledVector(_camUpCurr, height);
       _lookGoal
         .copy(s.pos)
-        .addScaledVector(s.forward, 13 + this.camRatioCurr * 7.5)
+        .addScaledVector(_camFollowDir, 13 + this.camRatioCurr * 7.5)
         .addScaledVector(_camUpCurr, 0.56);
 
       if (!this.hasInitCam) {
@@ -1037,10 +1018,10 @@ export class ShipTestEngine {
         this.hasInitCam = true;
       } else {
         // Tighten follow rate during catch-up so the camera physically surges forward to lock on
-        const baseFollow = this.cameraMode === 'far' ? 8.2 : 10.2;
-        const followRate = baseFollow + catchUp * 4.8;
+        const baseFollow = this.cameraMode === 'far' ? 14.5 : 17.5;
+        const followRate = baseFollow + catchUp * 7.0;
         this.camera.position.lerp(_camGoal, 1 - Math.exp(-followRate * dt));
-        _lookCurr.lerp(_lookGoal, 1 - Math.exp(-14 * dt));
+        _lookCurr.lerp(_lookGoal, 1 - Math.exp(-20 * dt));
       }
     }
 
@@ -1098,11 +1079,10 @@ export class ShipTestEngine {
       onWall: s.onWall,
       isBoosting: s.isBoosting,
       isAirBraking: s.isAirBraking,
-      isHandBraking: s.isHandBraking,
-      isDrifting: s.isDrifting,
-      driftCharge: s.driftCharge,
-      driftBoostActive: s.driftBoostTimer > 0,
       isGliding: s.isGliding,
+      glideBoostPct: Math.round(
+        Math.max(0, Math.min(1, s.glideBoostRemaining / Math.max(0.1, this.params.glideBoostMaxTime))) * 100,
+      ),
       trickLabel: this.trickLabel,
       cameraMode: this.cameraMode,
       webglError: this.webglError,
@@ -1117,6 +1097,8 @@ export class ShipTestEngine {
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
 

@@ -23,9 +23,6 @@ export interface ShipMotorParams {
   // Friction (Static μ_s & Kinetic μ_k scaled by Normal Force N)
   staticFriction: number; // μ_s for magnetic edge fins before breakaway
   kineticFriction: number; // μ_k while sliding/drifting
-  handBrakeForce: number; // Max handbrake force per kg (m/s²)
-  handBrakeFriction: number; // Loose μ_k during handbrake whip-slide
-  handBrakeTurnBoost: number; // Extra yaw torque multiplier on handbrake
   airBrakeTurnBoost: number; // Extra yaw torque multiplier with aero flaps
   lateralGrip: number; // Baseline steering damping assist (1/s)
   airBrakeGrip: number; // Side grip with air-brakes deployed (1/s)
@@ -49,11 +46,13 @@ export interface ShipMotorParams {
   glideJetRatio: number; // Fraction of ship weight countered by under-hull jets pushing air (~0.76)
   glideSinkDamping: number; // Air-cushion damping resisting steep drops (1/s)
   glideAirEfficiency: number; // Forward glide efficiency when pitching nose down/up
+  glideTransitionTime: number; // Time in air (s) for smooth hover -> glide transition
+  glideBoostMaxTime: number; // Max boost duration while in gliding mode (s)
 }
 
 export const DEFAULT_MOTOR_PARAMS: ShipMotorParams = {
-  mass: 9500, // Heavy 9.5-ton solid hull weight (kg)
-  gravity: 84, // Heavy car/skate slam off ramps!
+  mass: 11500, // Heavy 11.5-ton solid hull weight (kg)
+  gravity: 108, // Punchy, unmistakable heavy gravity & ramp drop!
   airDensity: 1.225,
   buoyancyVolume: 22, // Minimal buoyancy (<1%) — pure dead weight
 
@@ -63,17 +62,14 @@ export const DEFAULT_MOTOR_PARAMS: ShipMotorParams = {
   brakeForce: 62,
   reverseForce: 28,
 
-  // ½ * 1.225 * 0.52 * 112 / 9500 ≈ 0.00376 -> blazing ~124 m/s (~447 km/h) cruise at 9.5-ton mass!
+  // ½ * 1.225 * 0.52 * 135 / 11500 ≈ 0.00374 -> keeps blazing ~124 m/s (~447 km/h) cruise at 11.5-ton mass!
   dragCoeff: 0.52,
-  frontalArea: 112,
+  frontalArea: 135,
   linearDrag: 0.006, // Almost zero surface drag — coasts like ice!
   airDrag: 0.009,
 
   staticFriction: 0.22, // Ice-slick breakaway friction
   kineticFriction: 0.09, // True sheet-ice sliding across the bowl
-  handBrakeForce: 58,
-  handBrakeFriction: 0.05, // Long buttery skating whip-slides
-  handBrakeTurnBoost: 2.15,
   airBrakeTurnBoost: 1.55,
   lateralGrip: 0.42, // Loose bobsled-like carving & sideways drift
   airBrakeGrip: 0.28,
@@ -83,17 +79,19 @@ export const DEFAULT_MOTOR_PARAMS: ShipMotorParams = {
   airPitchControl: 0.0, // No airplane up/down pitching in mid-air
 
   hoverHeight: 1.55,
-  springStiffness: 182, // Heavy-duty springs supporting 9.5-ton mass under 84 m/s² gravity
-  springDamping: 23.5, // Planted heavy shock absorption on big landings
+  springStiffness: 228, // Heavy-duty springs supporting 11.5-ton mass under 108 m/s² gravity
+  springDamping: 26.5, // Planted heavy shock absorption on big landings
   emRepulsion: 64,
   slopeGravityFactor: 1.0,
   curveRadius: 19.0,
   tetherStiffness: 0, // No invisible coping tether wall
   barrierBounce: 0.34,
 
-  glideJetRatio: 0.58, // Strictly < 1.0 so boost cushions descent to glide — never flies upward!
-  glideSinkDamping: 1.7,
+  glideJetRatio: 0.34, // Jets soften descent slightly without killing gravity!
+  glideSinkDamping: 0.62,
   glideAirEfficiency: 0.5,
+  glideTransitionTime: 0.55, // Smooth 0.55s exponential transition into full gliding mode
+  glideBoostMaxTime: 3.0, // Limited 3.0s boost reserve while gliding
 };
 
 export interface SurfaceSample {
@@ -122,7 +120,6 @@ export interface MotorInput {
   brake: number; // 0..1
   steer: number; // -1 (right) .. +1 (left)
   airBrake: boolean;
-  handBrake: boolean;
   boost: boolean;
 }
 
@@ -134,6 +131,7 @@ export interface ShipMotorState {
   forward: THREE.Vector3; // World unit forward direction (ship local -Z)
   up: THREE.Vector3; // World unit up direction (ship local +Y, matches surface normal!)
   right: THREE.Vector3; // World unit right direction (ship local +X)
+  angVel: THREE.Vector3; // True 3D rigid-body world-space angular velocity (rad/s)
   quat: THREE.Quaternion; // Final rendered orientation (frame + subtle steering lean)
   steerRoll: number; // Extra visual lean from steering (rad)
 
@@ -147,15 +145,12 @@ export interface ShipMotorState {
   tensionForceN: number;
   liftForceN: number;
   isSliding: boolean;
-  isDrifting: boolean;
-  driftDir: number; // -1 (right), 0 (none), +1 (left)
-  driftCharge: number; // 0..1 mini-turbo charge while holding drift
-  driftBoostTimer: number; // > 0 when riding a drift-release turbo boost
-  driftJustReleased: number; // 0..1 impulse event when boost pops on release
   isGliding: boolean;
-  glideDeploy: number; // 0..1 boost-propulsion glide factor while airborne
-  isAirPitching: boolean; // True when airborne and Up/front has been held > 1s
-  airUpHoldTime: number; // Continuous time (s) Up/front is held while airborne
+  glideDeploy: number; // 0..1 active gliding boost propulsion factor
+  glideBlend: number; // 0..1 smooth hover-in-air -> full gliding transition (1.5s)
+  glideBoostRemaining: number; // Seconds of boost left in gliding mode
+  isAirPitching: boolean; // True once gliding mode rotation is unlocked
+  airTime: number; // Continuous time (s) spent airborne
 
   // Derived angles & rates for camera / telemetry
   yaw: number;
@@ -175,7 +170,6 @@ export interface ShipMotorState {
   onWall: boolean;
   isBoosting: boolean;
   isAirBraking: boolean;
-  isHandBraking: boolean;
   isBraking: boolean;
   justLandedStrength: number;
   barrierHitStrength: number;
@@ -199,9 +193,83 @@ const _gravVec = new THREE.Vector3();
 const _gravTan = new THREE.Vector3();
 const _dragVec = new THREE.Vector3();
 const _tmpForce = new THREE.Vector3();
+const _airFwdXZ = new THREE.Vector3();
+const _airRightXZ = new THREE.Vector3();
+const _liftDir = new THREE.Vector3();
+const _angAccel = new THREE.Vector3();
+const _alignErr = new THREE.Vector3();
+const _cornerWorld = new THREE.Vector3();
+const _rLever = new THREE.Vector3();
+const _vContact = new THREE.Vector3();
+const _vTan = new THREE.Vector3();
+const _rCrossN = new THREE.Vector3();
+const _invIRxN = new THREE.Vector3();
+const _rCrossT = new THREE.Vector3();
+const _invIRxT = new THREE.Vector3();
+const _impulse = new THREE.Vector3();
+const _torque = new THREE.Vector3();
+const _deltaOmega = new THREE.Vector3();
+const _tmpCross = new THREE.Vector3();
+
+// Real ship hull dimensions (from car.ts: L≈5.15m, W≈3.5m, H≈1.05m)
+const HULL_LENGTH = 5.15;
+const HULL_WIDTH = 3.5;
+const HULL_HEIGHT = 1.05;
+
+// 8 local rigid-body hull contact points (x = right, y = up, z = forward [-Z is nose])
+const HULL_CONTACTS: ReadonlyArray<readonly [number, number, number]> = [
+  [-0.95, -0.35, -2.55], // Front-left nose prong
+  [0.95, -0.35, -2.55],  // Front-right nose prong
+  [-1.75, -0.18, 0.35],  // Left wingtip
+  [1.75, -0.18, 0.35],   // Right wingtip
+  [-1.05, -0.32, 2.25],  // Rear-left tail
+  [1.05, -0.32, 2.25],   // Rear-right tail
+  [0.0, 0.56, -0.35],    // Canopy / upper nose roof (for upside-down contacts!)
+  [0.0, 0.5, 1.4],       // Rear upper deck (for upside-down contacts!)
+];
+
+// 4 corner hover-cushion mounts (x = right, z = aft-positive / nose-negative)
+const HOVER_MOUNTS: ReadonlyArray<readonly [number, number]> = [
+  [-0.95, -1.75], // Front-left cushion
+  [0.95, -1.75],  // Front-right cushion
+  [-1.1, 1.55],   // Rear-left cushion
+  [1.1, 1.55],    // Rear-right cushion
+];
+
+// Compute world-space I⁻¹ · τ using ship's local diagonal box inertia tensor (Ixx, Iyy, Izz)
+function applyInvInertiaWorld(
+  tau: THREE.Vector3,
+  state: ShipMotorState,
+  invIxx: number,
+  invIyy: number,
+  invIzz: number,
+  out: THREE.Vector3,
+): THREE.Vector3 {
+  const tx = tau.dot(state.right);
+  const ty = tau.dot(state.up);
+  // local +Z axis is -forward
+  const tz = -(tau.dot(state.forward));
+  const wx = tx * invIxx;
+  const wy = ty * invIyy;
+  const wz = tz * invIzz;
+  out.set(
+    state.right.x * wx + state.up.x * wy - state.forward.x * wz,
+    state.right.y * wx + state.up.y * wy - state.forward.y * wz,
+    state.right.z * wx + state.up.z * wy - state.forward.z * wz,
+  );
+  return out;
+}
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
+}
+
+const GLIDE_EXP_K = 2.8;
+const GLIDE_EXP_NORM = Math.exp(GLIDE_EXP_K) - 1;
+
+function expEaseIn01(t: number): number {
+  const c = clamp(t, 0, 1);
+  return (Math.exp(GLIDE_EXP_K * c) - 1) / GLIDE_EXP_NORM;
 }
 
 function updateBasisAndEuler(state: ShipMotorState): void {
@@ -243,6 +311,7 @@ export function createInitialMotorState(
     forward: fwd,
     up,
     right,
+    angVel: new THREE.Vector3(0, 0, 0),
     quat: new THREE.Quaternion(),
     steerRoll: 0,
     normalForceN: 0,
@@ -254,15 +323,12 @@ export function createInitialMotorState(
     tensionForceN: 0,
     liftForceN: 0,
     isSliding: false,
-    isDrifting: false,
-    driftDir: 0,
-    driftCharge: 0,
-    driftBoostTimer: 0,
-    driftJustReleased: 0,
     isGliding: false,
     glideDeploy: 0,
+    glideBlend: 0,
+    glideBoostRemaining: DEFAULT_MOTOR_PARAMS.glideBoostMaxTime,
     isAirPitching: false,
-    airUpHoldTime: 0,
+    airTime: 0,
     yaw: startYaw,
     pitch: 0,
     roll: 0,
@@ -279,7 +345,6 @@ export function createInitialMotorState(
     onWall: false,
     isBoosting: false,
     isAirBraking: false,
-    isHandBraking: false,
     isBraking: false,
     justLandedStrength: 0,
     barrierHitStrength: 0,
@@ -309,10 +374,8 @@ export function stepShipMotor(
   externalAppliedForce?: THREE.Vector3,
 ): void {
   const wasGrounded = state.grounded;
-  const wasDrifting = state.isDrifting;
   state.justLandedStrength = 0;
   state.barrierHitStrength = 0;
-  state.driftJustReleased = 0;
 
   const m = Math.max(100, params.mass);
   const g = params.gravity;
@@ -337,80 +400,51 @@ export function stepShipMotor(
   state.liftForceN = 0;
   state.isSliding = false;
 
-  // Boost-propulsion gliding: when airborne, holding Boost fires main propulsion
-  // through the wings to float & glide smoothly; releasing Boost lets gravity pull you down faster!
-  const inAirZone = !isNearSurface || (!wasGrounded && dist > params.hoverHeight * 1.4);
-  const wantsGlide = input.boost && inAirZone;
-  state.isGliding = wantsGlide;
-  state.glideDeploy = THREE.MathUtils.damp(state.glideDeploy, wantsGlide ? 1.0 : 0.0, wantsGlide ? 9.5 : 11.0, dt);
+  // Smooth hover-in-air -> gliding mode transition (0.55s) + limited gliding boost reserve!
+  const inAirZone = !isNearSurface || (!wasGrounded && dist > params.hoverHeight * 1.25);
+  const canUseGlideBoost = state.glideBoostRemaining > 0.02;
+  const wantsGlideBoost = input.boost && inAirZone && canUseGlideBoost;
 
-  // 1. Align ship's 3D orthonormal frame to surface normal when riding track,
-  //    or let it rotate freely with pitch/roll/yaw in mid-air (gentle stabilizer only when idle)!
-  if (isNearSurface && !wantsGlide) {
-    state.isAirPitching = false;
-    state.airUpHoldTime = 0;
-    _targetUp.copy(n);
-    const alignRate = surface.onWall ? 16 : 13;
-    state.up.lerp(_targetUp, 1 - Math.exp(-alignRate * dt)).normalize();
-    _projFwd.copy(state.forward).addScaledVector(state.up, -state.forward.dot(state.up));
-    if (_projFwd.lengthSq() > 1e-6) {
-      state.forward.copy(_projFwd).normalize();
-    }
-    state.right.crossVectors(state.forward, state.up).normalize();
-    state.pitchVel = THREE.MathUtils.damp(state.pitchVel, 0, 12, dt);
-    state.rollVel = THREE.MathUtils.damp(state.rollVel, 0, 12, dt);
+  if (!inAirZone) {
+    // Recharge gliding boost smoothly when hovering back on the track
+    state.glideBoostRemaining = Math.min(
+      params.glideBoostMaxTime,
+      state.glideBoostRemaining + dt * 1.65,
+    );
+    // Smoothly settle air timer & blend back into grounded hover without harsh snaps
+    state.airTime = THREE.MathUtils.damp(state.airTime, 0, 12, dt);
+    if (state.airTime < 0.01) state.airTime = 0;
+    state.glideBlend = THREE.MathUtils.damp(state.glideBlend, 0, 9.5, dt);
+    if (state.glideBlend < 0.005) state.glideBlend = 0;
   } else {
-    // Track how long the front/Up button is held continuously while in the air
-    if (input.throttle > 0) {
-      state.airUpHoldTime += dt;
-    } else {
-      state.airUpHoldTime = 0;
-    }
-    // Regular up/down steering activates ONLY after holding Up for more than 1 second while airborne
-    const canSteerPitch = state.airUpHoldTime > 1.0;
-    state.isAirPitching = canSteerPitch;
-
-    if (canSteerPitch) {
-      const pitchInput = input.throttle - input.brake;
-      const targetPitchVel = pitchInput * 1.75; // Smooth regular up/down steering
-      state.pitchVel = THREE.MathUtils.damp(state.pitchVel, targetPitchVel, 6.5, dt);
-      if (Math.abs(state.pitchVel) > 1e-4) {
-        _rotQ.setFromAxisAngle(state.right, state.pitchVel * dt);
-        state.forward.applyQuaternion(_rotQ).normalize();
-        state.up.applyQuaternion(_rotQ).normalize();
-        state.right.crossVectors(state.forward, state.up).normalize();
-        state.up.crossVectors(state.right, state.forward).normalize();
-      }
-    } else {
-      // Under 1s hold or released: keep attitude restrained and glide smoothly (no unintended rotation!)
-      state.pitchVel = THREE.MathUtils.damp(state.pitchVel, 0, 10, dt);
-      if (state.forward.y > 0.22 || state.forward.y < -0.35) {
-        const targetFy = clamp(state.forward.y, -0.35, 0.22);
-        state.forward.y = THREE.MathUtils.damp(state.forward.y, targetFy, 3.2, dt);
-        state.forward.normalize();
-        state.up.addScaledVector(state.forward, -state.up.dot(state.forward)).normalize();
-        state.right.crossVectors(state.forward, state.up).normalize();
-      }
-    }
-
-    // Left/Right rotates purely around the ship's horizontal forward axis (fast skate-style barrel-roll tricks!)
-    const targetRollVel = input.steer * (wantsGlide ? 4.2 : 3.6);
-    state.rollVel = THREE.MathUtils.damp(state.rollVel, targetRollVel, 8.2, dt); // snappy trick initiation & stop
-    _rotQ.setFromAxisAngle(state.forward, -state.rollVel * dt);
-    state.up.applyQuaternion(_rotQ).normalize();
-    state.right.crossVectors(state.forward, state.up).normalize();
-
-    // Subtle self-righting gyro when idle and not actively pitching
-    if (!canSteerPitch && Math.abs(input.steer) < 0.01) {
-      const gentleRate = wantsGlide ? 0.9 : 1.1;
-      state.up.lerp(_worldUp, 1 - Math.exp(-gentleRate * dt)).normalize();
-      _projFwd.copy(state.forward).addScaledVector(state.up, -state.forward.dot(state.up));
-      if (_projFwd.lengthSq() > 1e-6) {
-        state.forward.copy(_projFwd).normalize();
-      }
-      state.right.crossVectors(state.forward, state.up).normalize();
+    state.airTime += dt;
+    const tNorm = clamp(state.airTime / Math.max(0.2, params.glideTransitionTime), 0, 1);
+    const targetBlend = expEaseIn01(tNorm);
+    state.glideBlend = THREE.MathUtils.damp(state.glideBlend, targetBlend, 18.0, dt);
+    if (wantsGlideBoost) {
+      state.glideBoostRemaining = Math.max(0, state.glideBoostRemaining - dt);
     }
   }
+
+  const wantsGlide = wantsGlideBoost;
+  state.isGliding = wantsGlideBoost || (inAirZone && state.airTime >= params.glideTransitionTime * 0.92);
+  state.glideDeploy = THREE.MathUtils.damp(
+    state.glideDeploy,
+    wantsGlideBoost ? 1.0 : 0.0,
+    wantsGlideBoost ? 20.0 : 10.5,
+    dt,
+  );
+
+  // Real diagonal box-hull inertia tensor (I = 1/12 * m * (a² + b²))
+  const ixx = (m * (HULL_HEIGHT * HULL_HEIGHT + HULL_LENGTH * HULL_LENGTH)) / 12; // pitch
+  const iyy = (m * (HULL_WIDTH * HULL_WIDTH + HULL_LENGTH * HULL_LENGTH)) / 12;   // yaw
+  const izz = (m * (HULL_WIDTH * HULL_WIDTH + HULL_HEIGHT * HULL_HEIGHT)) / 12;   // roll
+  const invIxx = 1 / ixx;
+  const invIyy = 1 / iyy;
+  const invIzz = 1 / izz;
+  const invM = 1 / m;
+
+  _angAccel.set(0, 0, 0);
 
   // Tangent plane basis aligned with curved surface normal
   _projFwd.copy(state.forward).addScaledVector(n, -state.forward.dot(n));
@@ -424,7 +458,7 @@ export function stepShipMotor(
   const vDotN = state.vel.dot(n);
   const tanFwdBefore = state.vel.dot(_projFwd);
   const tanLatBefore = state.vel.dot(_perp);
-  // Only reverse steering direction when actively reversing straight (never flip during off-throttle drift spins!)
+  // Only reverse steering direction when actively reversing straight (never flip during off-throttle spins!)
   const isReversing =
     input.brake > 0 &&
     input.throttle === 0 &&
@@ -433,80 +467,92 @@ export function stepShipMotor(
   const steerSign = isReversing ? -1 : 1;
   const tangentSpeed = Math.hypot(tanFwdBefore, tanLatBefore);
 
-  // Determine powered Drift vs straight Handbrake:
-  // Holding Space while moving fast AND steering/throttling enters a high-speed controlled Drift!
-  const canDrift = isNearSurface && !wantsGlide && tangentSpeed > 14;
-  const wantsDrift = input.handBrake && canDrift && (Math.abs(input.steer) > 0.01 || input.throttle > 0 || wasDrifting);
+  // 1. REAL RIGID-BODY ANGULAR DYNAMICS (PD magnetic stabilizer CAN be overpowered by hard impacts!)
+  const omegaMag = state.angVel.length();
+  // High tumble speed momentarily reduces magnetic assist so stumbles/bounces follow through realistically!
+  const stumbleEase = clamp(1.0 - (omegaMag - 1.8) * 0.14, 0.28, 1.0);
 
-  if (wantsDrift) {
-    state.isDrifting = true;
-    if (state.driftDir === 0 && Math.abs(input.steer) > 0.01) {
-      state.driftDir = input.steer > 0 ? 1 : -1;
-    }
-  } else {
-    if (wasDrifting && state.driftCharge >= 0.32) {
-      const superTier = state.driftCharge >= 0.82;
-      state.driftBoostTimer = superTier ? 1.05 : 0.6;
-      state.driftJustReleased = superTier ? 1.0 : 0.55;
-    }
-    state.isDrifting = false;
-    state.driftDir = 0;
-    state.driftCharge = THREE.MathUtils.damp(state.driftCharge, 0, 8, dt);
-  }
+  if (isNearSurface && !wantsGlideBoost) {
+    state.isAirPitching = false;
 
-  if (state.driftBoostTimer > 0) {
-    state.driftBoostTimer = Math.max(0, state.driftBoostTimer - dt);
-  }
+    // Physical restoring torque pushing ship.up toward surface.normal (instead of hard lerp override!)
+    _alignErr.crossVectors(state.up, n);
+    const kp = (surface.onWall ? 48 : 38) * stumbleEase;
+    _angAccel.addScaledVector(_alignErr, kp);
 
-  // 2. Vertical-axis yaw steering ONLY when on the track; in mid-air Left/Right rolls instead!
-  if (isNearSurface && !wantsGlide) {
+    // Viscous angular damping opposing pitch/roll tumble while letting hard bounces rock the chassis!
+    const omegaYawComp = state.angVel.dot(state.up);
+    const kd = surface.onWall ? 7.8 : 6.4;
+    _angAccel.x -= (state.angVel.x - state.up.x * omegaYawComp) * kd;
+    _angAccel.y -= (state.angVel.y - state.up.y * omegaYawComp) * kd;
+    _angAccel.z -= (state.angVel.z - state.up.z * omegaYawComp) * kd;
+
+    // On-track yaw steering acts through angular torque so wall slams genuinely twist your heading!
     const speedSteerFactor = clamp(tangentSpeed / 8, 0.55, 1.0);
     const highSpeedTame = 1 - clamp(tangentSpeed / (params.maxSpeed * 1.25), 0, 0.14);
-    const turnMult = state.isDrifting
-      ? 1.72
-      : input.handBrake
-        ? params.handBrakeTurnBoost
-        : input.airBrake
-          ? params.airBrakeTurnBoost
-          : 1.0;
-
-    // During an active drift, steering into the drift deepens the angle while counter-steering holds it wide!
-    let effectiveSteer = input.steer;
-    if (state.isDrifting && state.driftDir !== 0) {
-      const aligned = input.steer * state.driftDir; // +1 into drift, 0 neutral, -1 counter-steer
-      effectiveSteer =
-        aligned > 0
-          ? state.driftDir * (1.0 + 0.18 * aligned)
-          : aligned < 0
-            ? state.driftDir * 0.12 + input.steer * 0.25
-            : state.driftDir * 0.52;
-    }
-
+    const turnMult = input.airBrake ? params.airBrakeTurnBoost : 1.0;
     const targetYawVel =
-      effectiveSteer *
+      input.steer *
       params.turnRate *
       turnMult *
       speedSteerFactor *
       highSpeedTame *
       steerSign;
-
-    // Acute turn-in bite with buttery-smooth hold during drift
-    const yawResp = state.isDrifting
-      ? 13.5
-      : Math.abs(input.steer) > 0.01
-        ? (input.handBrake ? 20 : 17.5)
-        : 14;
-    state.yawVel = THREE.MathUtils.damp(state.yawVel, targetYawVel, yawResp, dt);
-    _rotQ.setFromAxisAngle(state.up, state.yawVel * dt);
-    state.forward.applyQuaternion(_rotQ).normalize();
-    state.right.crossVectors(state.forward, state.up).normalize();
+    const yawResp = (Math.abs(input.steer) > 0.01 ? 15.5 : 10.5) * stumbleEase;
+    _angAccel.addScaledVector(state.up, (targetYawVel - omegaYawComp) * yawResp);
   } else {
-    // Damp out residual yaw spin cleanly once launched into the air
-    state.yawVel = THREE.MathUtils.damp(state.yawVel, 0, 7.5, dt);
-    if (Math.abs(state.yawVel) > 1e-3) {
-      _rotQ.setFromAxisAngle(state.up, state.yawVel * dt);
-      state.forward.applyQuaternion(_rotQ).normalize();
-      state.right.crossVectors(state.forward, state.up).normalize();
+    // Controls engage IMMEDIATELY on launch with zero dead-zone or branch snap!
+    // Impact starts very subtle and grows exponentially over the first 1.5s via state.glideBlend.
+    const auth = state.glideBlend;
+    state.isAirPitching = auth >= 0.85;
+
+    // Inverted pitch rotation: W/Up dives nose DOWN, S/Down pulls nose UP to flare & glide!
+    const pitchInput = input.brake - input.throttle;
+    const targetPitchVel = pitchInput * (wantsGlideBoost ? 2.85 : 2.55) * auth;
+    const curPitch = state.angVel.dot(state.right);
+    const pitchResp = THREE.MathUtils.lerp(3.2, 14.5, auth);
+    _angAccel.addScaledVector(state.right, (targetPitchVel - curPitch) * pitchResp);
+
+    // Roll rotation (Left/Right around ship's forward axis; angVel · forward = -rollVel)
+    const targetRollVel = input.steer * (wantsGlideBoost ? 4.9 : 4.5) * auth;
+    const curRoll = -state.angVel.dot(state.forward);
+    const rollResp = THREE.MathUtils.lerp(3.4, 15.5, auth);
+    _angAccel.addScaledVector(state.forward, -(targetRollVel - curRoll) * rollResp);
+
+    // Momentary air-driving yaw kick + wing-bank carving (immediately active, exponentially stronger!)
+    const curYawWorld = state.angVel.y;
+    let targetYawWorld = 0;
+    if (Math.abs(input.steer) > 0.01) {
+      targetYawWorld += input.steer * (wantsGlideBoost ? 1.55 : 0.95) * auth;
+    }
+    if (Math.abs(state.right.y) > 0.04) {
+      const bankStrength = wantsGlideBoost ? 1.85 : 1.15;
+      targetYawWorld += clamp(state.right.y, -0.95, 0.95) * auth * bankStrength;
+    }
+    const yawAirResp = THREE.MathUtils.lerp(
+      1.8,
+      Math.abs(input.steer) > 0.01 || wantsGlideBoost ? 8.8 : 3.4,
+      auth,
+    );
+    _angAccel.y += (targetYawWorld - curYawWorld) * yawAirResp;
+
+    // Gentle unified damping & upright leveling crossfades continuously (preserves early ramp wobble!)
+    const airDamp = THREE.MathUtils.lerp(1.55, 0.15, auth);
+    _angAccel.addScaledVector(state.angVel, -airDamp);
+
+    const idleLevelScale =
+      Math.abs(input.steer) < 0.05 && Math.abs(pitchInput) < 0.05 ? 1.0 : 1.0 - auth;
+    if (idleLevelScale > 0.01) {
+      _alignErr.crossVectors(state.up, _worldUp);
+      const levelKp = THREE.MathUtils.lerp(5.8, 6.2, auth) * stumbleEase * idleLevelScale;
+      _angAccel.addScaledVector(_alignErr, levelKp);
+
+      const minFy = THREE.MathUtils.lerp(-0.36, -0.26, auth);
+      const maxFy = THREE.MathUtils.lerp(0.26, 0.18, auth);
+      if (state.forward.y > maxFy || state.forward.y < minFy) {
+        const desiredFy = clamp(state.forward.y, minFy, maxFy);
+        _angAccel.addScaledVector(state.right, (desiredFy - state.forward.y) * 3.4 * idleLevelScale);
+      }
     }
   }
 
@@ -522,20 +568,10 @@ export function stepShipMotor(
   const tanFwd = state.vel.dot(_projFwd);
   const tanLat = state.vel.dot(_perp);
 
-  // Charge drift mini-turbo based on speed & sideways slip angle while holding Drift
-  if (state.isDrifting) {
-    const slipRatio = clamp(Math.abs(tanLat) / Math.max(12, Math.hypot(tanFwd, tanLat)), 0, 1);
-    const speedFill = clamp(tangentSpeed / 65, 0.35, 1.25);
-    const rate = (0.38 + slipRatio * 0.72) * speedFill;
-    state.driftCharge = Math.min(1, state.driftCharge + rate * dt);
-  }
-
-  const driftBoostActive = state.driftBoostTimer > 0;
-  state.isBoosting =
-    (input.boost && (!input.handBrake || wantsGlide || state.isDrifting) && (tanFwd > -4 || input.throttle > 0)) ||
-    driftBoostActive;
-  state.isHandBraking = input.handBrake && !state.isDrifting && !wantsGlide && isNearSurface && Math.hypot(tanFwd, tanLat) > 1.2;
-  state.isAirBraking = input.airBrake && !input.handBrake && !wantsGlide && Math.abs(tanFwd) > 6;
+  // Only the player can trigger boost — never automatic or orientation-dependent!
+  const boostAllowed = !inAirZone || wantsGlideBoost;
+  state.isBoosting = input.boost && boostAllowed;
+  state.isAirBraking = input.airBrake && !wantsGlide && Math.abs(tanFwd) > 6;
   state.isBraking = false;
 
   // -------------------------------------------------------------------------
@@ -565,21 +601,24 @@ export function stepShipMotor(
   //                  => True Surface Normal Force (N)
   // -------------------------------------------------------------------------
   let effectiveNormalLoad = 0; // Used to cap Coulomb Friction f ≤ μ·N!
+  // Belly hover pads & EM repulsion ONLY act when facing the track — upside-down hull cannot rocket off!
+  const hoverAlign = clamp((state.up.dot(n) - 0.15) / 0.55, 0, 1);
   if (isNearSurface) {
     const xCompress = params.hoverHeight - dist; // + when pushed closer than equilibrium
     const wPerp = Math.max(0, -_gravVec.dot(n));
     const fBuoyPerp = fBuoyMag * n.y;
 
-    // Hooke's law spring force F = -k·x pushing back along +surface.normal
-    const fSpring = m * params.springStiffness * xCompress;
-    const fDamp = -m * params.springDamping * vDotN;
+    // Hooke's law spring force F = -k·x pushing back along +surface.normal (scaled by belly alignment)
+    const fSpring = m * params.springStiffness * xCompress * hoverAlign;
+    const fDamp = -m * params.springDamping * vDotN * hoverAlign;
 
-    // Nonlinear electromagnetic track repulsion rising sharply as hull approaches deck/wall!
-    const distClamped = Math.max(0.42, dist);
-    const fEm =
+    // Nonlinear electromagnetic track repulsion (clamped safely so hard slams never explode skyward!)
+    const distClamped = Math.max(0.55, dist);
+    const fEmRaw =
       xCompress > 0
-        ? m * params.emRepulsion * (Math.pow(params.hoverHeight / distClamped, 1.75) - 1)
+        ? m * params.emRepulsion * (Math.pow(params.hoverHeight / distClamped, 1.75) - 1) * hoverAlign
         : 0;
+    const fEm = Math.min(fEmRaw, m * g * 4.2);
     state.emForceN = Math.max(0, fEm);
 
     // Centripetal curved-wall pressure (N_c = m·v_curve² / R) increases grip when carving fast!
@@ -589,25 +628,25 @@ export function stepShipMotor(
       : 0;
 
     // Total normal support force N pushed by the track against the hull
-    const rawN = wPerp - fBuoyPerp + fSpring + fEm + fDamp;
+    const rawN = (wPerp - fBuoyPerp) * hoverAlign + fSpring + fEm + fDamp;
     const supportN = Math.max(0, rawN);
 
     // Subtle speed-based magnetic wall lock when carving high on a curved vert transition
     let wallHugN = 0;
-    if (surface.onWall && dist > params.hoverHeight && dist < params.hoverHeight * 1.95) {
+    if (surface.onWall && hoverAlign > 0.35 && dist > params.hoverHeight && dist < params.hoverHeight * 1.95) {
       const hugScale = clamp((speed - 18) / 55, 0, 1);
-      wallHugN = -m * 15 * hugScale * (dist - params.hoverHeight);
+      wallHugN = -m * 15 * hugScale * (dist - params.hoverHeight) * hoverAlign;
     }
 
     const appliedN = supportN + wallHugN;
-    if (xCompress > -0.55 || dist < params.hoverHeight * 1.65 || (surface.onWall && dist < params.hoverHeight * 1.95)) {
+    if (hoverAlign > 0.01 && (xCompress > -0.55 || dist < params.hoverHeight * 1.65 || (surface.onWall && dist < params.hoverHeight * 1.95))) {
       _netForce.addScaledVector(n, appliedN);
     }
 
     // Effective load felt by friction scales from true N + centripetal bowl compression
     effectiveNormalLoad = Math.max(supportN + fCentrip * 0.65, wPerp * 0.35);
     state.normalForceN = Math.max(0, supportN + fCentrip);
-    state.compression = clamp(xCompress / Math.max(0.3, params.hoverHeight), -0.45, 1.0);
+    state.compression = clamp(xCompress / Math.max(0.3, params.hoverHeight), -0.45, 1.0) * hoverAlign;
   } else {
     state.compression = 0;
   }
@@ -615,16 +654,10 @@ export function stepShipMotor(
   // -------------------------------------------------------------------------
   // FORCE 6: Thrust (reaction force expelling ion mass backward along ship forward)
   // -------------------------------------------------------------------------
-  const boostScale = state.isBoosting
-    ? driftBoostActive
-      ? params.boostMultiplier * 1.12
-      : params.boostMultiplier
-    : 1.0;
-  const driftThrustKeep = state.isDrifting ? 0.88 : 1.0;
-  if ((input.throttle > 0 || driftBoostActive) && !state.isHandBraking) {
+  const boostScale = state.isBoosting ? params.boostMultiplier : 1.0;
+  if (input.throttle > 0) {
     const airScale = isNearSurface ? 1.0 : 0.34;
-    const throttleVal = driftBoostActive ? Math.max(input.throttle, 1.0) : input.throttle;
-    const fThrustMag = m * params.thrust * boostScale * throttleVal * driftThrustKeep * airScale;
+    const fThrustMag = m * params.thrust * boostScale * input.throttle * airScale;
     if (isNearSurface) {
       _netForce.addScaledVector(_projFwd, fThrustMag);
     } else {
@@ -646,8 +679,7 @@ export function stepShipMotor(
   // Punchy side-thruster steering kick when actively carving on the track (smoothly fades across 90° — never flips!)
   if (isNearSurface && Math.abs(input.steer) > 0.01 && ((tanFwd > 1.8 && !isReversing) || (isReversing && tanFwd < -1.8))) {
     const kickScale = clamp((Math.abs(tanFwd) - 1.8) / 14, 0, 1);
-    const kickMult = state.isDrifting ? 1.45 : input.handBrake ? 1.35 : 1.0;
-    const fSteerKick = m * 16 * kickScale * kickMult * input.steer * steerSign;
+    const fSteerKick = m * 16 * kickScale * input.steer * steerSign;
     // _perp points right; positive steer is left, so apply along -_perp
     _netForce.addScaledVector(_perp, -fSteerKick);
   }
@@ -657,25 +689,21 @@ export function stepShipMotor(
   // -------------------------------------------------------------------------
   let totalFricMag = 0;
   if (isNearSurface && effectiveNormalLoad > 1) {
-    // A) Lateral friction opposing side-slip (ultra-slick during Drift so the tail swings out cleanly!)
-    const muLat = state.isDrifting
-      ? params.kineticFriction * 0.45
-      : state.isHandBraking
-        ? params.handBrakeFriction
-        : state.isAirBraking
-          ? params.kineticFriction * 0.78
-          : Math.abs(tanLat) < 4.5 && !surface.onWall
-            ? params.staticFriction
-            : surface.onWall
-              ? params.kineticFriction * 0.72
-              : params.kineticFriction;
+    // A) Lateral friction opposing side-slip (keeps sheet-ice carving feel!)
+    const muLat = state.isAirBraking
+      ? params.kineticFriction * 0.78
+      : Math.abs(tanLat) < 4.5 && !surface.onWall
+        ? params.staticFriction
+        : surface.onWall
+          ? params.kineticFriction * 0.72
+          : params.kineticFriction;
 
-    if (Math.abs(tanLat) > 4.5 || state.isHandBraking || state.isDrifting) {
+    if (Math.abs(tanLat) > 4.5) {
       state.isSliding = true;
     }
     const maxLatFric = muLat * effectiveNormalLoad;
     // Desired stopping force to damp lateral velocity smoothly without sign overshoot
-    const latStopForce = (m * Math.abs(tanLat) * params.lateralGrip) * (state.isDrifting ? 0.36 : state.isHandBraking ? 0.55 : 1.0);
+    const latStopForce = m * Math.abs(tanLat) * params.lateralGrip;
     const latImpulseCap = (m * Math.abs(tanLat)) / Math.max(0.004, dt);
     const latFricMag = Math.min(maxLatFric, latStopForce, latImpulseCap);
     if (Math.abs(tanLat) > 0.05) {
@@ -683,17 +711,8 @@ export function stepShipMotor(
       totalFricMag += latFricMag;
     }
 
-    // B) Longitudinal braking / handbrake friction scaled by Normal Force N (skipped during powered Drift!)
-    if (state.isHandBraking && Math.abs(tanFwd) > 0.4) {
-      const fDemand = m * params.handBrakeForce;
-      const fMax = Math.max(params.kineticFriction * 1.15, params.staticFriction * 0.85) * effectiveNormalLoad;
-      const fCap = (m * Math.abs(tanFwd)) / Math.max(0.004, dt);
-      const fBrake = Math.min(fDemand, fMax, fCap);
-      _netForce.addScaledVector(_projFwd, -Math.sign(tanFwd) * fBrake);
-      totalFricMag += fBrake;
-      state.isBraking = true;
-      state.isSliding = true;
-    } else if (input.brake > 0 && !state.isDrifting && tanFwd > 1.5) {
+    // B) Longitudinal braking friction scaled by Normal Force N
+    if (input.brake > 0 && tanFwd > 1.5) {
       const fDemand = m * params.brakeForce * input.brake;
       const fMax = params.staticFriction * effectiveNormalLoad;
       const fCap = (m * Math.abs(tanFwd)) / Math.max(0.004, dt);
@@ -711,7 +730,7 @@ export function stepShipMotor(
   if (speed > 0.05) {
     const glideDragTrim = state.glideDeploy > 0.05 ? (1.0 - 0.32 * state.glideDeploy + input.brake * 0.45 * state.glideDeploy) : 1.0;
     const flapAreaMult =
-      (state.isAirBraking || state.isHandBraking ? 2.2 : state.isDrifting ? 1.04 : state.isBraking ? 1.45 : 1.0) * glideDragTrim;
+      (state.isAirBraking ? 2.2 : state.isBraking ? 1.45 : 1.0) * glideDragTrim;
     const effArea = params.frontalArea * flapAreaMult;
     const quadDragMag = 0.5 * params.airDensity * params.dragCoeff * effArea * speed * speed;
     const viscousMag = m * (isNearSurface ? params.linearDrag : params.airDrag) * speed;
@@ -726,41 +745,81 @@ export function stepShipMotor(
   // Boost propulsion ONLY cushions falls & extends glide — never flies upward like an airplane!
   // -------------------------------------------------------------------------
   if (!isNearSurface) {
-    if (state.glideDeploy > 0.02) {
-      const dep = state.glideDeploy;
-      const airSpeed = Math.hypot(state.vel.x, state.vel.z);
-      const speedLiftFactor = clamp(0.45 + airSpeed / 75, 0.45, 1.0);
+    const gb = state.glideBlend; // 0 (launch hover) -> 1 (full gliding mode at 1.5s)
+    const dep = state.glideDeploy; // 0..1 active limited boost thrust while gliding
+    const nosePitchSin = clamp(state.forward.y, -0.85, 0.85);
+    const flareAmount = clamp(nosePitchSin / 0.55, 0, 1); // Nose up -> float/flare!
+    const diveAmount = clamp(-nosePitchSin / 0.55, 0, 1); // Nose down -> dive for speed!
 
-      // Lift/cushion pushes along ship's tilted +up axis, strictly capped below weight so you glide & slowly descend
-      const maxGlideLift = m * g * 0.78 * dep;
-      const boostLiftMag = Math.min(maxGlideLift, m * g * params.glideJetRatio * speedLiftFactor * dep);
-      _netForce.addScaledVector(state.up, boostLiftMag);
-      state.liftForceN = boostLiftMag;
-
-      // Air-cushion damping resists falling along ship's -up axis (smooth heavy glide, never rockets up)
-      const vDotShipUp = state.vel.dot(state.up);
-      if (vDotShipUp < 0) {
-        const fAirCushion = -m * params.glideSinkDamping * vDotShipUp * dep;
-        _netForce.addScaledVector(state.up, fAirCushion);
-        state.liftForceN += fAirCushion;
-      }
-
-      // Forward glide boost pushes horizontally along heading (never powering upward climbs!)
-      const fAirBoost = m * params.thrust * params.boostMultiplier * 0.48 * dep;
-      _tmpForce.set(state.forward.x, Math.min(0, state.forward.y), state.forward.z);
-      if (_tmpForce.lengthSq() > 1e-4) {
-        _tmpForce.normalize();
-        _netForce.addScaledVector(_tmpForce, fAirBoost);
-        state.thrustForceN += fAirBoost;
-      }
-
-      // Heavy wing keel damping opposes side-slip along the tilted right wing axis
-      const vDotShipRight = state.vel.dot(state.right);
-      const keelForce = m * vDotShipRight * 1.15 * dep;
-      _netForce.addScaledVector(state.right, -keelForce);
+    _airFwdXZ.set(state.forward.x, 0, state.forward.z);
+    if (_airFwdXZ.lengthSq() > 1e-5) {
+      _airFwdXZ.normalize();
     } else {
-      // Without boost in mid-air, massive heavy weight slams the ship back down onto the bowl like a car!
-      _netForce.y -= m * g * 0.62;
+      _airFwdXZ.set(surface.tangent.x, 0, surface.tangent.z).normalize();
+    }
+    _airRightXZ.crossVectors(_airFwdXZ, _worldUp).normalize();
+
+    const airSpeed = Math.hypot(state.vel.x, state.vel.z);
+    const speedLiftFactor = clamp(0.45 + airSpeed / 70, 0.45, 1.0);
+
+    // Smooth world-up-biased cushion so barrel rolls NEVER slam you downward!
+    _liftDir.copy(_worldUp).lerp(state.up, 0.16).normalize();
+    if (_liftDir.y < 0.72) _liftDir.copy(_worldUp);
+
+    // 1) Light airborne cushion — strong gravity always pulls the heavy ship noticeably downward!
+    const passiveLiftFrac = THREE.MathUtils.lerp(0.02, 0.08 + flareAmount * 0.09 - diveAmount * 0.08, gb);
+    const boostLiftFrac = dep * params.glideJetRatio * (1.0 + flareAmount * 0.22 - diveAmount * 0.2) * speedLiftFactor;
+    const totalLiftMag = Math.min(
+      m * g * (0.48 + flareAmount * 0.08),
+      m * g * Math.max(0, passiveLiftFrac + boostLiftFrac),
+    );
+    _netForce.addScaledVector(_liftDir, totalLiftMag);
+    state.liftForceN = totalLiftMag;
+
+    // 2) Subtle sink damping (prevents parachute stalling so drops feel heavy and real!)
+    if (state.vel.y < 0) {
+      const passiveDamp = THREE.MathUtils.lerp(0.08, Math.max(0.05, 0.22 + flareAmount * 0.22 - diveAmount * 0.14), gb);
+      const boostDamp = dep * params.glideSinkDamping * (1.0 + flareAmount * 0.55 - diveAmount * 0.3);
+      const fAirCushion = -m * (passiveDamp + boostDamp) * state.vel.y;
+      _netForce.y += fAirCushion;
+      state.liftForceN += fAirCushion;
+    }
+
+    // 3) Strong downward weight so jumps drop hard and fast, easing only slightly when boosting & flaring
+    const unboostedExtraG = THREE.MathUtils.lerp(
+      0.62,
+      0.38 - flareAmount * 0.12 + diveAmount * 0.18,
+      gb,
+    );
+    const extraG = unboostedExtraG * (1.0 - dep * 0.65);
+    if (extraG > 0.001) {
+      _netForce.y -= m * g * extraG;
+    }
+
+    // 4) Extra forward surge ONLY when player actively holds boost — never auto-boost from pitch/orientation!
+    const diveSpeedGain = dep * diveAmount * 18;
+    const flareSpeedBleed = flareAmount * (5 * gb + 6 * dep);
+    const boostForward = dep * params.thrust * params.boostMultiplier * 0.44;
+    const fAirForward = m * (boostForward + diveSpeedGain - flareSpeedBleed);
+    _netForce.addScaledVector(_airFwdXZ, fAirForward);
+    if (fAirForward > 0 && dep > 0.01) state.thrustForceN += fAirForward;
+
+    // 5) Wing-bank carving + momentary lateral air-thruster kick to actively "drive" in mid-air!
+    const bankStrength = (0.48 * gb + 0.85 * dep) * (30 + airSpeed * 0.42);
+    if (bankStrength > 0.05) {
+      const bankForce = m * clamp(state.right.y, -0.95, 0.95) * bankStrength;
+      _netForce.addScaledVector(_airRightXZ, -bankForce);
+    }
+
+    if (Math.abs(input.steer) > 0.01 && gb > 0.001) {
+      const fAirSteerKick = m * input.steer * (wantsGlideBoost ? 58 : 34) * gb;
+      _netForce.addScaledVector(_airRightXZ, -fAirSteerKick);
+    }
+
+    const keelStrength = 0.65 * gb + 1.45 * dep;
+    if (keelStrength > 0.01) {
+      const vDotRightXZ = state.vel.dot(_airRightXZ);
+      _netForce.addScaledVector(_airRightXZ, -m * vDotRightXZ * keelStrength);
     }
   }
 
@@ -772,8 +831,45 @@ export function stepShipMotor(
     _netForce.add(externalAppliedForce);
   }
 
-  // Integrate acceleration a = ΣF / m -> velocity -> position
-  state.vel.addScaledVector(_netForce, dt / m);
+  // 4-corner differential hover suspension torque (disabled when upside down so roof slams don't rocket!)
+  if (isNearSurface && !wantsGlideBoost && hoverAlign > 0.05) {
+    const cornerBaseK = m * (params.springStiffness * 0.24) * hoverAlign;
+    const cornerDampC = m * (params.springDamping * 0.22) * hoverAlign;
+    _torque.set(0, 0, 0);
+    for (let i = 0; i < HOVER_MOUNTS.length; i++) {
+      const [lx, lz] = HOVER_MOUNTS[i];
+      _rLever.set(
+        state.right.x * lx - state.forward.x * lz,
+        state.right.y * lx - state.forward.y * lz,
+        state.right.z * lx - state.forward.z * lz,
+      );
+      // Corner perpendicular distance above track surface plane
+      const cornerDist = dist + _rLever.dot(n);
+      const xComp = params.hoverHeight - cornerDist;
+      if (xComp > 0) {
+        _tmpCross.crossVectors(state.angVel, _rLever);
+        const cornerVn = (state.vel.x + _tmpCross.x) * n.x +
+                         (state.vel.y + _tmpCross.y) * n.y +
+                         (state.vel.z + _tmpCross.z) * n.z;
+        const fCorner = Math.max(0, cornerBaseK * xComp - cornerDampC * cornerVn);
+        _impulse.copy(n).multiplyScalar(fCorner);
+        _tmpCross.crossVectors(_rLever, _impulse);
+        _torque.add(_tmpCross);
+      }
+    }
+    applyInvInertiaWorld(_torque, state, invIxx, invIyy, invIzz, _deltaOmega);
+    _angAccel.add(_deltaOmega);
+  }
+
+  // Integrate linear acceleration a = ΣF / m -> velocity -> position
+  state.vel.addScaledVector(_netForce, dt * invM);
+
+  // Integrate angular acceleration -> true 3D rigid-body angular velocity (clamped for safety)
+  state.angVel.addScaledVector(_angAccel, dt);
+  const wLen = state.angVel.length();
+  if (wLen > 9.5) {
+    state.angVel.multiplyScalar(9.5 / wLen);
+  }
 
   // Safety speed cap (terminal speed is naturally governed by quadratic v² drag)
   const newSpeed = state.vel.length();
@@ -784,35 +880,143 @@ export function stepShipMotor(
 
   state.pos.addScaledVector(state.vel, dt);
 
-  // Contact constraint ONLY while physically inside the halfpipe bowl (never blocks exiting past the lips!)
+  // -------------------------------------------------------------------------
+  // 6-POINT RIGID-BODY HULL COLLISION & BOUNCE SOLVER (Δv = J/m, Δω = I⁻¹(r×J))
+  // Realistic car-like ramp bounce, nose slap, wingtip scrape & wall stumble!
+  // -------------------------------------------------------------------------
   const relPosX = state.pos.x - surface.point.x;
   const relPosY = state.pos.y - surface.point.y;
   const relPosZ = state.pos.z - surface.point.z;
   let newDist = relPosX * n.x + relPosY * n.y + relPosZ * n.z;
-  const minClear = 0.55;
-  if (insideTrack && newDist < minClear && newDist > -4.5) {
-    const push = minClear - newDist;
-    state.pos.addScaledVector(n, push);
-    newDist = minClear;
-    const impactVn = state.vel.dot(n);
-    if (impactVn < 0) {
-      state.vel.addScaledVector(n, -impactVn * 1.1);
-      if (!wasGrounded && Math.abs(impactVn) > 5.0) {
-        state.justLandedStrength = clamp(Math.abs(impactVn) / 26, 0.15, 1.0);
+  const minHullClear = 0.24;
+
+  if (insideTrack && newDist < 3.4 && newDist > -5.5) {
+    let deepestPen = 0;
+    let maxImpactVn = 0;
+    const isSteepWall = surface.onWall && surface.wallAngleDeg > 32;
+    const contactMu = isSteepWall ? 0.42 : 0.14;
+
+    for (let i = 0; i < HULL_CONTACTS.length; i++) {
+      const [lx, ly, lz] = HULL_CONTACTS[i];
+      _rLever.set(
+        state.right.x * lx + state.up.x * ly - state.forward.x * lz,
+        state.right.y * lx + state.up.y * ly - state.forward.y * lz,
+        state.right.z * lx + state.up.z * ly - state.forward.z * lz,
+      );
+      _cornerWorld.copy(state.pos).add(_rLever);
+      const dCorner =
+        (_cornerWorld.x - surface.point.x) * n.x +
+        (_cornerWorld.y - surface.point.y) * n.y +
+        (_cornerWorld.z - surface.point.z) * n.z;
+
+      if (dCorner < minHullClear) {
+        const pen = minHullClear - dCorner;
+        if (pen > deepestPen) deepestPen = pen;
+
+        // Contact point velocity v_c = vel + angVel × r
+        _tmpCross.crossVectors(state.angVel, _rLever);
+        _vContact.copy(state.vel).add(_tmpCross);
+        const vn = _vContact.dot(n);
+
+        if (vn < 0) {
+          const impactSpeed = -vn;
+          if (impactSpeed > maxImpactVn) maxImpactVn = impactSpeed;
+
+          // Effective inverse mass along contact normal: 1/m + n · (I⁻¹(r × n) × r)
+          _rCrossN.crossVectors(_rLever, n);
+          applyInvInertiaWorld(_rCrossN, state, invIxx, invIyy, invIzz, _invIRxN);
+          _tmpCross.crossVectors(_invIRxN, _rLever);
+          const kNorm = invM + _tmpCross.dot(n);
+
+          // Restitution e: soft on gentle touch, harsh car-like bounce on hard slams & wall hits!
+          const restitution =
+            impactSpeed < 3.5
+              ? 0.08
+              : clamp((isSteepWall ? 0.42 : 0.34) + (impactSpeed - 3.5) / 52, 0.32, 0.58);
+          const jn = (-(1 + restitution) * vn) / Math.max(1e-6, kNorm);
+
+          // Apply normal rigid-body impulse to linear & angular momentum
+          _impulse.copy(n).multiplyScalar(jn);
+          state.vel.addScaledVector(_impulse, invM);
+          _torque.crossVectors(_rLever, _impulse);
+          applyInvInertiaWorld(_torque, state, invIxx, invIyy, invIzz, _deltaOmega);
+          state.angVel.add(_deltaOmega);
+
+          // Tangential Coulomb friction impulse (snags front corners & twists hull on wall scrapes!)
+          _vTan.copy(_vContact).addScaledVector(n, -vn);
+          const vTanLen = _vTan.length();
+          if (vTanLen > 0.15) {
+            _vTan.divideScalar(vTanLen);
+            _rCrossT.crossVectors(_rLever, _vTan);
+            applyInvInertiaWorld(_rCrossT, state, invIxx, invIyy, invIzz, _invIRxT);
+            _tmpCross.crossVectors(_invIRxT, _rLever);
+            const kTan = invM + _tmpCross.dot(_vTan);
+            const jtUnclamped = -vTanLen / Math.max(1e-6, kTan);
+            const jt = clamp(jtUnclamped, -contactMu * jn, contactMu * jn);
+
+            _impulse.copy(_vTan).multiplyScalar(jt);
+            state.vel.addScaledVector(_impulse, invM);
+            _torque.crossVectors(_rLever, _impulse);
+            applyInvInertiaWorld(_torque, state, invIxx, invIyy, invIzz, _deltaOmega);
+            state.angVel.add(_deltaOmega);
+          }
+
+          if (isSteepWall && impactSpeed > 5.0) {
+            state.lastBarrierSide = surface.signedLateral >= 0 ? 1 : -1;
+            const hitStr = clamp(impactSpeed / 28, 0.18, 1.0);
+            if (hitStr > state.barrierHitStrength) state.barrierHitStrength = hitStr;
+          }
+        }
+      }
+    }
+
+    // Separate hull smoothly along surface normal based on deepest penetrating contact corner
+    if (deepestPen > 0) {
+      const push = Math.min(deepestPen, 1.6);
+      state.pos.addScaledVector(n, push);
+      newDist += push;
+      if (!wasGrounded && maxImpactVn > 4.5) {
+        state.justLandedStrength = Math.max(
+          state.justLandedStrength,
+          clamp(maxImpactVn / 24, 0.18, 1.0),
+        );
+      } else if (maxImpactVn > 11.0 && !isSteepWall) {
+        // Hard bottom-out bounce even during continuous high-speed ramp compression
+        state.justLandedStrength = Math.max(
+          state.justLandedStrength,
+          clamp(maxImpactVn / 32, 0.15, 0.9),
+        );
       }
     }
   }
+
+  // Integrate world-space angular velocity onto ship's orthonormal basis via exact axis-angle rotation
+  const finalW = state.angVel.length();
+  const angleStep = finalW * dt;
+  if (angleStep > 1e-6) {
+    _tmpCross.copy(state.angVel).divideScalar(finalW);
+    _rotQ.setFromAxisAngle(_tmpCross, angleStep);
+    state.forward.applyQuaternion(_rotQ).normalize();
+    state.up.applyQuaternion(_rotQ).normalize();
+    state.right.crossVectors(state.forward, state.up).normalize();
+    state.up.crossVectors(state.right, state.forward).normalize();
+  }
+
+  // Sync derived scalar angular rates from real rigid-body angVel (drives camera, flaps, plumes, tricks!)
+  state.pitchVel = state.angVel.dot(state.right);
+  state.yawVel = state.angVel.dot(state.up);
+  state.rollVel = -state.angVel.dot(state.forward);
 
   // Steering bank roll & air-brake flap animation
   const nextTanFwd = state.vel.dot(_projFwd);
   const nextTanLat = state.vel.dot(_perp);
   const speedRollScale = clamp(Math.abs(nextTanFwd) / 40, 0.25, 1.0);
   const targetSteerRoll = input.steer * speedRollScale * params.maxBankAngle;
-  state.steerRoll = THREE.MathUtils.damp(state.steerRoll, targetSteerRoll, isNearSurface ? 15 : 7, dt);
+  state.steerRoll = THREE.MathUtils.damp(state.steerRoll, targetSteerRoll, 16, dt);
 
   state.airBrakeFlap = THREE.MathUtils.damp(
     state.airBrakeFlap,
-    !wantsGlide && (state.isHandBraking || state.isAirBraking || state.isBraking) ? 1.0 : 0.0,
+    !wantsGlide && (state.isAirBraking || state.isBraking) ? 1.0 : 0.0,
     15,
     dt,
   );
