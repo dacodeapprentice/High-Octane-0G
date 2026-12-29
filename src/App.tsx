@@ -6,8 +6,7 @@ import {
   RotateCcw,
   Zap,
 } from 'lucide-react';
-import { ShipTestEngine, TestTelemetry } from './game/engine';
-import { DEFAULT_MOTOR_PARAMS } from './game/shipMotor';
+import type { ShipTestEngine, TestTelemetry } from './game/engine';
 import { ChapterMusicSquare } from './components/ChapterMusicSquare';
 
 const INITIAL_TELEMETRY: TestTelemetry = {
@@ -15,7 +14,7 @@ const INITIAL_TELEMETRY: TestTelemetry = {
   forwardSpeed: 0,
   lateralSpeed: 0,
   verticalSpeed: 0,
-  altitude: DEFAULT_MOTOR_PARAMS.hoverHeight,
+  altitude: 1.55,
   slopeAngleDeg: 0,
   wallAngleDeg: 0,
   pitchDeg: 0,
@@ -25,7 +24,6 @@ const INITIAL_TELEMETRY: TestTelemetry = {
   onRamp: false,
   onWall: false,
   isBoosting: false,
-  isAirBraking: false,
   isGliding: false,
   glideBoostPct: 100,
   trickLabel: null,
@@ -38,14 +36,21 @@ export default function App() {
   const engineRef = useRef<ShipTestEngine | null>(null);
 
   const [telemetry, setTelemetry] = useState<TestTelemetry>(INITIAL_TELEMETRY);
+  const [musicPlayerOpen, setMusicPlayerOpen] = useState(false);
 
   useEffect(() => {
     const el = mountRef.current;
     if (!el) return;
-    const engine = new ShipTestEngine(el, (t) => setTelemetry(t));
-    engineRef.current = engine;
+    let active = true;
+    let instance: ShipTestEngine | null = null;
+    void import('./game/engine').then(({ ShipTestEngine: Engine }) => {
+      if (!active) return;
+      instance = new Engine(el, (t) => setTelemetry(t));
+      engineRef.current = instance;
+    });
     return () => {
-      engine.dispose();
+      active = false;
+      instance?.dispose();
       engineRef.current = null;
     };
   }, []);
@@ -111,7 +116,10 @@ export default function App() {
         </div>
       )}
 
-      {/* Minimal Top HUD: control hints (left) & utility controls (right) */}
+      {/* Top-right pinned music UI (square on top, vertical menu flush along right edge) */}
+      <ChapterMusicSquare onPlayerOpenChange={setMusicPlayerOpen} />
+
+      {/* Minimal Top HUD: control hints (left) & utility controls (right of main viewport) */}
       <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-between gap-4 p-4 sm:p-5">
         {/* Desktop control instructions on top */}
         <div className="hidden h-9 items-center gap-2 rounded-lg border border-cyan-400/20 bg-[#070a14]/76 px-3.5 text-xs text-white/70 md:flex">
@@ -124,9 +132,12 @@ export default function App() {
           <span>R Reset</span>
         </div>
 
-        {/* Right utility controls */}
-        <div className="pointer-events-auto ml-auto flex items-center gap-1.5">
-          <ChapterMusicSquare />
+        {/* Right utility controls (offset left so they never overlap the corner music UI) */}
+        <div
+          className={`pointer-events-auto ml-auto flex items-start gap-1.5 transition-[margin] duration-200 ${
+            musicPlayerOpen ? 'mr-[192px] sm:mr-[188px]' : 'mr-8 sm:mr-7'
+          }`}
+        >
           <button
             onClick={() => engineRef.current?.cycleCamera()}
             title="Cycle camera (C)"
@@ -216,7 +227,7 @@ export default function App() {
           </button>
           <button
             {...touchBind('brake')}
-            aria-label="Brake"
+            aria-label="Brake and reverse"
             className="flex h-13 w-11 items-center justify-center rounded-xl border border-white/25 bg-[#070a14]/82 text-[11px] font-bold text-white active:bg-white/20"
           >
             BRK

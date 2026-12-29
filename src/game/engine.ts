@@ -29,7 +29,6 @@ export interface TestTelemetry {
   onRamp: boolean;
   onWall: boolean;
   isBoosting: boolean;
-  isAirBraking: boolean;
   isGliding: boolean;
   glideBoostPct: number;
   trickLabel: string | null;
@@ -42,7 +41,6 @@ export interface TouchInput {
   right: boolean;
   accel: boolean;
   brake: boolean;
-  airBrake: boolean;
   boost: boolean;
 }
 
@@ -157,7 +155,6 @@ export class ShipTestEngine {
     right: false,
     accel: false,
     brake: false,
-    airBrake: false,
     boost: false,
   };
 
@@ -505,7 +502,6 @@ export class ShipTestEngine {
     this.touch.right = false;
     this.touch.accel = false;
     this.touch.brake = false;
-    this.touch.airBrake = false;
     this.touch.boost = false;
   }
 
@@ -538,8 +534,24 @@ export class ShipTestEngine {
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    // Never intercept browser shortcuts like Ctrl+C, Cmd+C, Ctrl+R, Cmd+W, Alt+Left
+    if (e.ctrlKey || e.metaKey || e.altKey) {
+      return;
+    }
+
     const code = e.code;
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) {
       e.preventDefault();
     }
     if (this.keys.has(code)) return;
@@ -591,7 +603,6 @@ export class ShipTestEngine {
       steer:
         (this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.touch.left ? 1 : 0) -
         (this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.touch.right ? 1 : 0),
-      airBrake: this.touch.airBrake,
       boost:
         this.keys.has('ShiftLeft') ||
         this.keys.has('ShiftRight') ||
@@ -784,15 +795,15 @@ export class ShipTestEngine {
       ? Math.sin(tNow * 4.5) * 0.045 - 0.35
       : Math.sin(tNow * 14) * 0.025 * s.glideDeploy - 0.35;
 
-    // Snappy articulated air-brake / aileron flaps react instantly to pitch & roll while gliding
-    const baseFlap = s.airBrakeFlap * 0.65;
+    // Articulated rear aero flaps react to braking & mid-air pitch/roll while gliding
+    const baseFlap = s.brakeFlap * 0.65;
     const airPitchFlap = !s.grounded ? THREE.MathUtils.clamp(-s.pitchVel * 0.14, -0.35, 0.38) : 0;
     const airRollFlap = !s.grounded ? THREE.MathUtils.clamp(s.rollVel * 0.12, -0.42, 0.42) : 0;
     this.shipMesh.airBrakeFlaps[0].rotation.x = THREE.MathUtils.clamp(baseFlap + airPitchFlap + airRollFlap, -0.45, 0.78);
     this.shipMesh.airBrakeFlaps[1].rotation.x = THREE.MathUtils.clamp(baseFlap + airPitchFlap - airRollFlap, -0.45, 0.78);
 
     // Brake & boost light cues (boost glow strictly tied to player-triggered isBoosting!)
-    this.shipMesh.brakeLightMat.emissiveIntensity = s.isBraking || s.isAirBraking ? 3.2 : 0.65;
+    this.shipMesh.brakeLightMat.emissiveIntensity = s.isBraking ? 3.2 : 0.65;
     this.shipMesh.glowStripMat.emissiveIntensity = s.isBoosting ? 3.8 : 2.0;
 
     // Ion thruster plumes flare strictly on player boost & carve differentially when steering in mid-air
@@ -1078,7 +1089,6 @@ export class ShipTestEngine {
       onRamp: s.onRamp,
       onWall: s.onWall,
       isBoosting: s.isBoosting,
-      isAirBraking: s.isAirBraking,
       isGliding: s.isGliding,
       glideBoostPct: Math.round(
         Math.max(0, Math.min(1, s.glideBoostRemaining / Math.max(0.1, this.params.glideBoostMaxTime))) * 100,

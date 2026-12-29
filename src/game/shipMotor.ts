@@ -23,9 +23,7 @@ export interface ShipMotorParams {
   // Friction (Static μ_s & Kinetic μ_k scaled by Normal Force N)
   staticFriction: number; // μ_s for magnetic edge fins before breakaway
   kineticFriction: number; // μ_k while sliding/drifting
-  airBrakeTurnBoost: number; // Extra yaw torque multiplier with aero flaps
   lateralGrip: number; // Baseline steering damping assist (1/s)
-  airBrakeGrip: number; // Side grip with air-brakes deployed (1/s)
 
   // Steering & Applied Torque
   turnRate: number; // Target yaw angular velocity (rad/s)
@@ -60,7 +58,7 @@ export const DEFAULT_MOTOR_PARAMS: ShipMotorParams = {
   boostMultiplier: 1.75,
   maxSpeed: 172, // blistering top speed governed naturally by v² drag (~124 m/s cruise, ~164 m/s boost)
   brakeForce: 62,
-  reverseForce: 28,
+  reverseForce: 58, // Matches forward thrust magnitude (inverted along depth axis)
 
   // ½ * 1.225 * 0.52 * 135 / 11500 ≈ 0.00374 -> keeps blazing ~124 m/s (~447 km/h) cruise at 11.5-ton mass!
   dragCoeff: 0.52,
@@ -70,9 +68,7 @@ export const DEFAULT_MOTOR_PARAMS: ShipMotorParams = {
 
   staticFriction: 0.22, // Ice-slick breakaway friction
   kineticFriction: 0.09, // True sheet-ice sliding across the bowl
-  airBrakeTurnBoost: 1.55,
   lateralGrip: 0.42, // Loose bobsled-like carving & sideways drift
-  airBrakeGrip: 0.28,
 
   turnRate: 3.05, // Acute, razor-sharp carving turns
   maxBankAngle: 0.38, // Aggressive skate-like carve lean (~22°)
@@ -117,9 +113,8 @@ export interface SurfaceSample {
 
 export interface MotorInput {
   throttle: number; // 0..1
-  brake: number; // 0..1
+  brake: number; // 0..1 (brake / reverse with exponential impact ramp)
   steer: number; // -1 (right) .. +1 (left)
-  airBrake: boolean;
   boost: boolean;
 }
 
@@ -169,11 +164,13 @@ export interface ShipMotorState {
   onRamp: boolean;
   onWall: boolean;
   isBoosting: boolean;
-  isAirBraking: boolean;
   isBraking: boolean;
+  reverseHoldTime: number; // Continuous time (s) holding reverse/brake
+  reverseBlend: number; // 0..1 exponential transition of brake/reverse impact
+  reverseRotInverted: boolean; // Flips yaw orientation while reversing until brake is released or throttle pressed
   justLandedStrength: number;
   barrierHitStrength: number;
-  airBrakeFlap: number;
+  brakeFlap: number;
   compression: number;
   sampleIndex: number;
   lastBarrierSide: number;
@@ -216,7 +213,7 @@ const HULL_LENGTH = 5.15;
 const HULL_WIDTH = 3.5;
 const HULL_HEIGHT = 1.05;
 
-// 8 local rigid-body hull contact points (x = right, y = up, z = forward [-Z is nose])
+// 9 local rigid-body hull contact points (x = right, y = up, z = forward [-Z is nose])
 const HULL_CONTACTS: ReadonlyArray<readonly [number, number, number]> = [
   [-0.95, -0.35, -2.55], // Front-left nose prong
   [0.95, -0.35, -2.55],  // Front-right nose prong
@@ -224,8 +221,9 @@ const HULL_CONTACTS: ReadonlyArray<readonly [number, number, number]> = [
   [1.75, -0.18, 0.35],   // Right wingtip
   [-1.05, -0.32, 2.25],  // Rear-left tail
   [1.05, -0.32, 2.25],   // Rear-right tail
-  [0.0, 0.56, -0.35],    // Canopy / upper nose roof (for upside-down contacts!)
-  [0.0, 0.5, 1.4],       // Rear upper deck (for upside-down contacts!)
+  [-0.48, 0.52, -0.3],   // Canopy left shoulder (upside-down stability)
+  [0.48, 0.52, -0.3],    // Canopy right shoulder (upside-down stability)
+  [0.0, 0.48, 1.35],     // Rear upper deck (upside-down contact)
 ];
 
 // 4 corner hover-cushion mounts (x = right, z = aft-positive / nose-negative)
@@ -270,6 +268,29 @@ const GLIDE_EXP_NORM = Math.exp(GLIDE_EXP_K) - 1;
 function expEaseIn01(t: number): number {
   const c = clamp(t, 0, 1);
   return (Math.exp(GLIDE_EXP_K * c) - 1) / GLIDE_EXP_NORM;
+}
+
+// Singularity-free righting torque vector: never drops to zero at 180° inverted!
+function computeUprightTorqueDir(
+  curUp: THREE.Vector3,
+  targetUp: THREE.Vector3,
+  fallbackAxis: THREE.Vector3,
+  out: THREE.Vector3,
+): THREE.Vector3 {
+  const dot = curUp.dot(targetUp);
+  out.crossVectors(curUp, targetUp);
+  const lenSq = out.lengthSq();
+  if (dot < 0) {
+    // Past 90° tilt / upside down: keep full unit magnitude (avoid sin(180°)=0 deadlock!)
+    if (lenSq < 1e-4) {
+      out.copy(fallbackAxis);
+      if (out.lengthSq() < 1e-4) out.set(0, 0, -1);
+      else out.normalize();
+    } else {
+      out.multiplyScalar(1 / Math.sqrt(lenSq));
+    }
+  }
+  return out;
 }
 
 function updateBasisAndEuler(state: ShipMotorState): void {
@@ -344,11 +365,13 @@ export function createInitialMotorState(
     onRamp: false,
     onWall: false,
     isBoosting: false,
-    isAirBraking: false,
     isBraking: false,
+    reverseHoldTime: 0,
+    reverseBlend: 0,
+    reverseRotInverted: false,
     justLandedStrength: 0,
     barrierHitStrength: 0,
-    airBrakeFlap: 0,
+    brakeFlap: 0,
     compression: 0,
     sampleIndex: 0,
     lastBarrierSide: 0,
@@ -435,6 +458,21 @@ export function stepShipMotor(
     dt,
   );
 
+  // Smooth exponential transition of brake/reverse impact when holding reverse
+  const REVERSE_RAMP_TIME = 0.85;
+  if (input.brake > 0 && isNearSurface && !wantsGlide) {
+    state.reverseHoldTime += dt;
+    const revNorm = clamp(state.reverseHoldTime / REVERSE_RAMP_TIME, 0, 1);
+    const revTarget = expEaseIn01(revNorm);
+    state.reverseBlend = THREE.MathUtils.damp(state.reverseBlend, revTarget, 14.0, dt);
+  } else {
+    state.reverseHoldTime = THREE.MathUtils.damp(state.reverseHoldTime, 0, 12.0, dt);
+    if (state.reverseHoldTime < 0.01) state.reverseHoldTime = 0;
+    state.reverseBlend = THREE.MathUtils.damp(state.reverseBlend, 0, 10.0, dt);
+    if (state.reverseBlend < 0.005) state.reverseBlend = 0;
+  }
+  const revImpact = 0.15 + 0.85 * state.reverseBlend;
+
   // Real diagonal box-hull inertia tensor (I = 1/12 * m * (a² + b²))
   const ixx = (m * (HULL_HEIGHT * HULL_HEIGHT + HULL_LENGTH * HULL_LENGTH)) / 12; // pitch
   const iyy = (m * (HULL_WIDTH * HULL_WIDTH + HULL_LENGTH * HULL_LENGTH)) / 12;   // yaw
@@ -458,51 +496,53 @@ export function stepShipMotor(
   const vDotN = state.vel.dot(n);
   const tanFwdBefore = state.vel.dot(_projFwd);
   const tanLatBefore = state.vel.dot(_perp);
-  // Only reverse steering direction when actively reversing straight (never flip during off-throttle spins!)
-  const isReversing =
-    input.brake > 0 &&
-    input.throttle === 0 &&
-    tanFwdBefore < -3.0 &&
-    Math.abs(tanFwdBefore) > Math.abs(tanLatBefore) * 1.25;
-  const steerSign = isReversing ? -1 : 1;
+  if (input.brake === 0 || input.throttle > 0) {
+    state.reverseRotInverted = false;
+  } else if (tanFwdBefore <= 0.5) {
+    state.reverseRotInverted = true;
+  }
+  const reverseRotSign = state.reverseRotInverted ? -1 : 1;
   const tangentSpeed = Math.hypot(tanFwdBefore, tanLatBefore);
 
   // 1. REAL RIGID-BODY ANGULAR DYNAMICS (PD magnetic stabilizer CAN be overpowered by hard impacts!)
   const omegaMag = state.angVel.length();
-  // High tumble speed momentarily reduces magnetic assist so stumbles/bounces follow through realistically!
-  const stumbleEase = clamp(1.0 - (omegaMag - 1.8) * 0.14, 0.28, 1.0);
+  const upDotN = state.up.dot(n);
+  const skimmingInverted = isNearSurface && dist < params.hoverHeight * 1.65 && upDotN < 0.22;
+  // High tumble speed momentarily reduces magnetic assist so stumbles/bounces follow through realistically,
+  // but never disables recovery when the ship is deeply inverted on the deck!
+  const stumbleEase = upDotN < 0.25 ? 1.0 : clamp(1.0 - (omegaMag - 1.8) * 0.14, 0.28, 1.0);
 
-  if (isNearSurface && !wantsGlideBoost) {
+  if ((isNearSurface && !wantsGlideBoost) || skimmingInverted) {
     state.isAirPitching = false;
 
-    // Physical restoring torque pushing ship.up toward surface.normal (instead of hard lerp override!)
-    _alignErr.crossVectors(state.up, n);
-    const kp = (surface.onWall ? 48 : 38) * stumbleEase;
+    // Singularity-free restoring torque pushing ship.up toward surface.normal
+    computeUprightTorqueDir(state.up, n, state.forward, _alignErr);
+    const kp = (upDotN < 0.22 ? 56 : surface.onWall ? 48 : 38) * stumbleEase;
     _angAccel.addScaledVector(_alignErr, kp);
 
     // Viscous angular damping opposing pitch/roll tumble while letting hard bounces rock the chassis!
     const omegaYawComp = state.angVel.dot(state.up);
-    const kd = surface.onWall ? 7.8 : 6.4;
+    const kd = upDotN < 0.22 ? 9.0 : surface.onWall ? 7.8 : 6.4;
     _angAccel.x -= (state.angVel.x - state.up.x * omegaYawComp) * kd;
     _angAccel.y -= (state.angVel.y - state.up.y * omegaYawComp) * kd;
     _angAccel.z -= (state.angVel.z - state.up.z * omegaYawComp) * kd;
 
-    // On-track yaw steering acts through angular torque so wall slams genuinely twist your heading!
+    // Attenuate yaw steering while upside down so holding steer cannot spin the ship like a top on its roof!
+    const uprightSteerScale = clamp((upDotN - 0.1) / 0.45, 0, 1);
     const speedSteerFactor = clamp(tangentSpeed / 8, 0.55, 1.0);
     const highSpeedTame = 1 - clamp(tangentSpeed / (params.maxSpeed * 1.25), 0, 0.14);
-    const turnMult = input.airBrake ? params.airBrakeTurnBoost : 1.0;
     const targetYawVel =
       input.steer *
       params.turnRate *
-      turnMult *
       speedSteerFactor *
       highSpeedTame *
-      steerSign;
+      reverseRotSign *
+      uprightSteerScale;
     const yawResp = (Math.abs(input.steer) > 0.01 ? 15.5 : 10.5) * stumbleEase;
     _angAccel.addScaledVector(state.up, (targetYawVel - omegaYawComp) * yawResp);
   } else {
     // Controls engage IMMEDIATELY on launch with zero dead-zone or branch snap!
-    // Impact starts very subtle and grows exponentially over the first 1.5s via state.glideBlend.
+    // Impact starts very subtle and grows exponentially over the first 0.55s via state.glideBlend.
     const auth = state.glideBlend;
     state.isAirPitching = auth >= 0.85;
 
@@ -519,15 +559,16 @@ export function stepShipMotor(
     const rollResp = THREE.MathUtils.lerp(3.4, 15.5, auth);
     _angAccel.addScaledVector(state.forward, -(targetRollVel - curRoll) * rollResp);
 
-    // Momentary air-driving yaw kick + wing-bank carving (immediately active, exponentially stronger!)
+    // Momentary air-driving yaw kick + wing-bank carving (clamped upright so upside-down weave never loops!)
     const curYawWorld = state.angVel.y;
+    const airUpright = clamp(state.up.y, 0, 1);
     let targetYawWorld = 0;
     if (Math.abs(input.steer) > 0.01) {
-      targetYawWorld += input.steer * (wantsGlideBoost ? 1.55 : 0.95) * auth;
+      targetYawWorld += input.steer * (wantsGlideBoost ? 1.55 : 0.95) * auth * (0.35 + 0.65 * airUpright);
     }
-    if (Math.abs(state.right.y) > 0.04) {
+    if (Math.abs(state.right.y) > 0.04 && airUpright > 0.05) {
       const bankStrength = wantsGlideBoost ? 1.85 : 1.15;
-      targetYawWorld += clamp(state.right.y, -0.95, 0.95) * auth * bankStrength;
+      targetYawWorld += clamp(state.right.y, -0.95, 0.95) * auth * bankStrength * airUpright;
     }
     const yawAirResp = THREE.MathUtils.lerp(
       1.8,
@@ -537,21 +578,26 @@ export function stepShipMotor(
     _angAccel.y += (targetYawWorld - curYawWorld) * yawAirResp;
 
     // Gentle unified damping & upright leveling crossfades continuously (preserves early ramp wobble!)
-    const airDamp = THREE.MathUtils.lerp(1.55, 0.15, auth);
+    const airDamp = THREE.MathUtils.lerp(1.55, 0.25, auth);
     _angAccel.addScaledVector(state.angVel, -airDamp);
 
-    const idleLevelScale =
-      Math.abs(input.steer) < 0.05 && Math.abs(pitchInput) < 0.05 ? 1.0 : 1.0 - auth;
-    if (idleLevelScale > 0.01) {
-      _alignErr.crossVectors(state.up, _worldUp);
-      const levelKp = THREE.MathUtils.lerp(5.8, 6.2, auth) * stumbleEase * idleLevelScale;
+    const noAirInput = Math.abs(input.steer) < 0.05 && Math.abs(pitchInput) < 0.05;
+    const idleLevelScale = noAirInput ? 1.0 : 1.0 - auth;
+    // Also apply singularity-free self-righting gently if stuck deeply upside down in low air
+    const lowAirInverted = state.up.y < -0.15 && dist < params.hoverHeight * 3.5;
+    const levelStrength = lowAirInverted ? Math.max(idleLevelScale, 0.85) : idleLevelScale;
+    if (levelStrength > 0.01) {
+      computeUprightTorqueDir(state.up, _worldUp, state.forward, _alignErr);
+      const levelKp = THREE.MathUtils.lerp(5.8, lowAirInverted ? 14.0 : 6.8, auth) * (lowAirInverted ? 1.0 : stumbleEase) * levelStrength;
       _angAccel.addScaledVector(_alignErr, levelKp);
 
-      const minFy = THREE.MathUtils.lerp(-0.36, -0.26, auth);
-      const maxFy = THREE.MathUtils.lerp(0.26, 0.18, auth);
-      if (state.forward.y > maxFy || state.forward.y < minFy) {
-        const desiredFy = clamp(state.forward.y, minFy, maxFy);
-        _angAccel.addScaledVector(state.right, (desiredFy - state.forward.y) * 3.4 * idleLevelScale);
+      if (idleLevelScale > 0.01) {
+        const minFy = THREE.MathUtils.lerp(-0.36, -0.26, auth);
+        const maxFy = THREE.MathUtils.lerp(0.26, 0.18, auth);
+        if (state.forward.y > maxFy || state.forward.y < minFy) {
+          const desiredFy = clamp(state.forward.y, minFy, maxFy);
+          _angAccel.addScaledVector(state.right, (desiredFy - state.forward.y) * 3.4 * idleLevelScale);
+        }
       }
     }
   }
@@ -571,7 +617,6 @@ export function stepShipMotor(
   // Only the player can trigger boost — never automatic or orientation-dependent!
   const boostAllowed = !inAirZone || wantsGlideBoost;
   state.isBoosting = input.boost && boostAllowed;
-  state.isAirBraking = input.airBrake && !wantsGlide && Math.abs(tanFwd) > 6;
   state.isBraking = false;
 
   // -------------------------------------------------------------------------
@@ -670,16 +715,16 @@ export function stepShipMotor(
     }
     state.thrustForceN = fThrustMag;
   } else if (input.brake > 0 && isNearSurface && tanFwd <= 1.5) {
-    // Reverse ion thruster
-    const fRev = -m * params.reverseForce * input.brake;
+    // Reverse ion thruster mirrors forward thrust (inverted along depth axis) with smooth exponential ramp
+    const fRev = -m * params.reverseForce * boostScale * input.brake * revImpact;
     _netForce.addScaledVector(_projFwd, fRev);
     state.thrustForceN = Math.abs(fRev);
   }
 
-  // Punchy side-thruster steering kick when actively carving on the track (smoothly fades across 90° — never flips!)
-  if (isNearSurface && Math.abs(input.steer) > 0.01 && ((tanFwd > 1.8 && !isReversing) || (isReversing && tanFwd < -1.8))) {
+  // Punchy side-thruster steering kick when carving on the track (matches rotation orientation)
+  if (isNearSurface && Math.abs(input.steer) > 0.01 && Math.abs(tanFwd) > 1.8) {
     const kickScale = clamp((Math.abs(tanFwd) - 1.8) / 14, 0, 1);
-    const fSteerKick = m * 16 * kickScale * input.steer * steerSign;
+    const fSteerKick = m * 16 * kickScale * input.steer * reverseRotSign;
     // _perp points right; positive steer is left, so apply along -_perp
     _netForce.addScaledVector(_perp, -fSteerKick);
   }
@@ -689,10 +734,9 @@ export function stepShipMotor(
   // -------------------------------------------------------------------------
   let totalFricMag = 0;
   if (isNearSurface && effectiveNormalLoad > 1) {
-    // A) Lateral friction opposing side-slip (keeps sheet-ice carving feel!)
-    const muLat = state.isAirBraking
-      ? params.kineticFriction * 0.78
-      : Math.abs(tanLat) < 4.5 && !surface.onWall
+    // A) Lateral friction opposing side-slip (keeps sheet-ice carving feel)
+    const muLat =
+      Math.abs(tanLat) < 4.5 && !surface.onWall
         ? params.staticFriction
         : surface.onWall
           ? params.kineticFriction * 0.72
@@ -711,9 +755,9 @@ export function stepShipMotor(
       totalFricMag += latFricMag;
     }
 
-    // B) Longitudinal braking friction scaled by Normal Force N
+    // B) Longitudinal braking friction with smooth exponential impact ramp
     if (input.brake > 0 && tanFwd > 1.5) {
-      const fDemand = m * params.brakeForce * input.brake;
+      const fDemand = m * params.brakeForce * input.brake * revImpact;
       const fMax = params.staticFriction * effectiveNormalLoad;
       const fCap = (m * Math.abs(tanFwd)) / Math.max(0.004, dt);
       const fBrake = Math.min(fDemand, fMax, fCap);
@@ -729,8 +773,7 @@ export function stepShipMotor(
   // -------------------------------------------------------------------------
   if (speed > 0.05) {
     const glideDragTrim = state.glideDeploy > 0.05 ? (1.0 - 0.32 * state.glideDeploy + input.brake * 0.45 * state.glideDeploy) : 1.0;
-    const flapAreaMult =
-      (state.isAirBraking ? 2.2 : state.isBraking ? 1.45 : 1.0) * glideDragTrim;
+    const flapAreaMult = (state.isBraking ? 1.0 + 0.45 * revImpact : 1.0) * glideDragTrim;
     const effArea = params.frontalArea * flapAreaMult;
     const quadDragMag = 0.5 * params.airDensity * params.dragCoeff * effArea * speed * speed;
     const viscousMag = m * (isNearSurface ? params.linearDrag : params.airDrag) * speed;
@@ -998,8 +1041,11 @@ export function stepShipMotor(
     _rotQ.setFromAxisAngle(_tmpCross, angleStep);
     state.forward.applyQuaternion(_rotQ).normalize();
     state.up.applyQuaternion(_rotQ).normalize();
-    state.right.crossVectors(state.forward, state.up).normalize();
-    state.up.crossVectors(state.right, state.forward).normalize();
+    state.right.crossVectors(state.forward, state.up);
+    if (state.right.lengthSq() > 1e-6) {
+      state.right.normalize();
+      state.up.crossVectors(state.right, state.forward).normalize();
+    }
   }
 
   // Sync derived scalar angular rates from real rigid-body angVel (drives camera, flaps, plumes, tricks!)
@@ -1011,15 +1057,14 @@ export function stepShipMotor(
   const nextTanFwd = state.vel.dot(_projFwd);
   const nextTanLat = state.vel.dot(_perp);
   const speedRollScale = clamp(Math.abs(nextTanFwd) / 40, 0.25, 1.0);
-  const targetSteerRoll = input.steer * speedRollScale * params.maxBankAngle;
+  const targetSteerRoll =
+    isNearSurface && state.up.dot(n) > 0.35
+      ? input.steer * speedRollScale * params.maxBankAngle
+      : 0;
   state.steerRoll = THREE.MathUtils.damp(state.steerRoll, targetSteerRoll, 16, dt);
 
-  state.airBrakeFlap = THREE.MathUtils.damp(
-    state.airBrakeFlap,
-    !wantsGlide && (state.isAirBraking || state.isBraking) ? 1.0 : 0.0,
-    15,
-    dt,
-  );
+  const targetFlap = !wantsGlide && state.isBraking ? revImpact * 0.65 : 0;
+  state.brakeFlap = THREE.MathUtils.damp(state.brakeFlap, targetFlap, 15, dt);
 
   updateBasisAndEuler(state);
 
