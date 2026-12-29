@@ -86,7 +86,7 @@ export const DEFAULT_MOTOR_PARAMS: ShipMotorParams = {
   glideJetRatio: 0.34, // Jets soften descent slightly without killing gravity!
   glideSinkDamping: 0.62,
   glideAirEfficiency: 0.5,
-  glideTransitionTime: 0.55, // Smooth 0.55s exponential transition into full gliding mode
+  glideTransitionTime: 0.4, // Fast 0.40s intense exponential transition into full gliding mode
   glideBoostMaxTime: 3.0, // Limited 3.0s boost reserve while gliding
 };
 
@@ -270,6 +270,14 @@ function expEaseIn01(t: number): number {
   return (Math.exp(GLIDE_EXP_K * c) - 1) / GLIDE_EXP_NORM;
 }
 
+const GLIDE_INTENSE_K = 3.6;
+const GLIDE_INTENSE_NORM = Math.exp(GLIDE_INTENSE_K) - 1;
+
+function glideEaseIn01(t: number): number {
+  const c = clamp(t, 0, 1);
+  return (Math.exp(GLIDE_INTENSE_K * c) - 1) / GLIDE_INTENSE_NORM;
+}
+
 // Singularity-free righting torque vector: never drops to zero at 180° inverted!
 function computeUprightTorqueDir(
   curUp: THREE.Vector3,
@@ -423,7 +431,7 @@ export function stepShipMotor(
   state.liftForceN = 0;
   state.isSliding = false;
 
-  // Smooth hover-in-air -> gliding mode transition (0.55s) + limited gliding boost reserve!
+  // Fast intense hover-in-air -> gliding mode transition (0.40s) + limited gliding boost reserve!
   const inAirZone = !isNearSurface || (!wasGrounded && dist > params.hoverHeight * 1.25);
   const canUseGlideBoost = state.glideBoostRemaining > 0.02;
   const wantsGlideBoost = input.boost && inAirZone && canUseGlideBoost;
@@ -441,9 +449,9 @@ export function stepShipMotor(
     if (state.glideBlend < 0.005) state.glideBlend = 0;
   } else {
     state.airTime += dt;
-    const tNorm = clamp(state.airTime / Math.max(0.2, params.glideTransitionTime), 0, 1);
-    const targetBlend = expEaseIn01(tNorm);
-    state.glideBlend = THREE.MathUtils.damp(state.glideBlend, targetBlend, 18.0, dt);
+    const tNorm = clamp(state.airTime / Math.max(0.1, params.glideTransitionTime), 0, 1);
+    const targetBlend = glideEaseIn01(tNorm);
+    state.glideBlend = THREE.MathUtils.damp(state.glideBlend, targetBlend, 28.0, dt);
     if (wantsGlideBoost) {
       state.glideBoostRemaining = Math.max(0, state.glideBoostRemaining - dt);
     }
